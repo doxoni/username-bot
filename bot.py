@@ -52,7 +52,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("username-bot")
 
 KEYBOARD = ReplyKeyboardMarkup(
-    [["5 символов", "6 символов"]],
+    [["5 символов", "6 символов"], ["Стоп"]],
     resize_keyboard=True,
     one_time_keyboard=False,
 )
@@ -62,7 +62,8 @@ STOP_MARKUP = InlineKeyboardMarkup([[InlineKeyboardButton("Стоп", callback_d
 WELCOME = (
     "Ищу свободные юзернеймы.\n"
     "Нажми кнопку с нужной длиной — бот будет проверять имена, пока не найдёт "
-    "свободное, и пришлёт его сюда.\n\n"
+    "свободное, и пришлёт его сюда.\n"
+    "Остановить поиск — кнопка «Стоп» внизу или слово «стоп».\n\n"
     "Свободное имя не может быть выставлено на продажу в Fragment: "
     "туда попадают только уже занятые имена."
 )
@@ -137,7 +138,9 @@ async def _get_mtproto():
         return _mtproto_client
     async with _mtproto_lock:
         if _mtproto_client is None or not _mtproto_client.is_connected():
-            client = await asyncio.to_thread(make_client)
+            # Создаём в основном цикле: Telethon при создании берёт
+            # текущий event loop, а в отдельном потоке его нет.
+            client = make_client()
             await client.start()
             _mtproto_client = client
     return _mtproto_client
@@ -218,7 +221,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
         context.user_data["stop"] = False
         try:
             await status_message.edit_text(
-                f"Остановлено. Проверено {checked}, свободных {found}."
+                f"⏹ Поиск остановлен. Проверено {checked}, свободных {found}."
             )
         except Exception:
             pass
@@ -236,7 +239,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (update.message.text or "").strip().lower() if update.message else ""
     if text in ("стоп", "stop", "останови", "хватит"):
         context.user_data["stop"] = True
-        await update.message.reply_text("Останавливаю…")
+        await update.message.reply_text("⏹ Останавливаю…")
         return
     if text in ("5 символов", "5", "5 symbols"):
         await _search(update, context, 5)
