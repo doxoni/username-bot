@@ -108,6 +108,13 @@ def _describe(name: str, info: dict | None) -> str:
     return "\n".join(lines)
 
 
+# ---------- Общий клиент MTProto ----------
+# Один файл сессии — два клиента конфликтуют («database is locked»),
+# поэтому клиент создаётся один раз и переиспользуется всеми поисками.
+_mtproto_client = None
+_mtproto_lock = asyncio.Lock()
+
+
 def _mtproto_ready() -> bool:
     """Настроен ли вход в MTProto (ключи есть и сессия сохранена)."""
     if not SESSION_PATH.with_suffix(".session").exists():
@@ -121,15 +128,30 @@ def _mtproto_ready() -> bool:
         return False
 
 
-def _check_batch(usernames: list[str], mtproto_client) -> list[str]:
+async def _get_mtproto():
+    """Вернуть общий запущенный клиент MTProto или None."""
+    global _mtproto_client
+    if not _mtproto_ready():
+        return None
+    if _mtproto_client is not None and _mtproto_client.is_connected():
+        return _mtproto_client
+    async with _mtproto_lock:
+        if _mtproto_client is None or not _mtproto_client.is_connected():
+            client = await asyncio.to_thread(make_client)
+            await client.start()
+            _mtproto_client = client
+    return _mtproto_client
+
+
+async def _check_batch(usernames: list[str], mtproto_client) -> list[str]:
     """Проверить пачку: MTProto, если настроен, иначе t.me.
 
     :return: список свободных имён (без @).
     """
     if mtproto_client is not None:
-        return mtproto_check_many(mtproto_client, usernames)
+        return await mtproto_check_many(mtproto_client, usernames)
     checker = UsernameChecker()
-    return [name for name, _ in checker.check_many(usernames)]
+    return [name for name, _ in await asyncio.to_thread(checker.check_many, usernames)]
 
 
 async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: int) -> None:
@@ -148,14 +170,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     context.user_data["stop"] = False
     context.user_data["seen"] = set()
 
-    mtproto_client = None
-    if _mtproto_ready():
-        try:
-            mtproto_client = await asyncio.to_thread(make_client)
-            await asyncio.to_thread(mtproto_client.start)
-        except Exception:
-            logger.exception("Не удалось войти в MTProto, проверяю через t.me")
-            mtproto_client = None
+    mtproto_client = await _get_mtproto()
     precise = mtproto_client is not None
 
     status_message = await message.reply_text("Ищу…", reply_markup=STOP_MARKUP)
@@ -166,7 +181,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     try:
         while not context.user_data.get("stop"):
             names = generate(length, BATCH_SIZE)
-            free = await asyncio.to_thread(_check_batch, names, mtproto_client)
+            free = await _check_batch(names, mtproto_client)
             checked += len(names)
 
             fresh = [name for name in free if name not in context.user_data["seen"]]
@@ -199,11 +214,6 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
         logger.exception("Ошибка в поиске")
         await message.reply_text("Что-то пошло не так, поиск остановлен. Попробуй ещё раз.")
     finally:
-        if mtproto_client is not None:
-            try:
-                await asyncio.to_thread(mtproto_client.disconnect)
-            except Exception:
-                pass
         context.user_data["busy"] = False
         context.user_data["stop"] = False
         try:
@@ -267,7 +277,12 @@ def main() -> None:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        application = Application.builder().token(load_token()).build()
+        application = (
+            Application.builder()
+            .token(load_token())
+            .concurrent_updates(True)
+            .build()
+        )
         application.add_handler(CommandHandler("start", start))
         application.add_handler(CommandHandler("check", check_one))
         application.add_handler(CallbackQueryHandler(stop_search, pattern="^stop$"))
