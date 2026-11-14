@@ -13,14 +13,36 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from app.config import CHECK_DELAY, MAX_RETRIES, REQUEST_TIMEOUT
+from app.config import CHECK_DELAY, CHECK_WORKERS, MAX_RETRIES, REQUEST_TIMEOUT
 
 API_URL = "https://api.telegram.org/bot{token}/getChat?chat_id={chat_id}"
 
 FREE = "free"
 TAKEN = "taken"
 ERROR = "error"
+
+
+def _preview_on_t_me(username: str, timeout: float = REQUEST_TIMEOUT) -> bool | None:
+    """Проверить страницу t.me: есть ли превью занятого имени.
+
+    :return: True — имя занято, False — свободно, None — проверить не удалось.
+    """
+    request = urllib.request.Request(
+        f"https://t.me/{urllib.parse.quote(username)}",
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    if "tgme_page_title" in html:
+        return True
+    if "tgme_page_extra" in html or "tgme_page_photo_image" in html:
+        return True
+    return False
 
 
 class UsernameChecker:
@@ -61,10 +83,12 @@ class UsernameChecker:
                     wait = _retry_after(body) or self.delay * (attempt + 1) * 2
                     self._sleep(wait)
                     continue
-                if exc.code == 400 and "chat not found" in body:
-                    return FREE
-                if exc.code == 400 and "user not found" in body:
-                    # Иногда Telegram отвечает так вместо «chat not found».
+                if exc.code == 400 and ("chat not found" in body or "user not found" in body):
+                    # Telegram не нашёл чат — обычно имя свободно.
+                    # Перепроверяем через t.me: если там есть превью,
+                    # имя на самом деле занято (Bot API иногда ошибается).
+                    if _preview_on_t_me(username, self.timeout):
+                        return TAKEN
                     return FREE
                 return ERROR
             except (urllib.error.URLError, TimeoutError, OSError):
@@ -79,22 +103,29 @@ class UsernameChecker:
 
     # ---------- Пачка имён ----------
 
-    def check_many(self, usernames: list[str], on_result=None) -> list[tuple[str, str]]:
-        """Проверить список имён по очереди.
+    def check_many(
+        self, usernames: list[str], workers: int = CHECK_WORKERS, on_result=None
+    ) -> list[tuple[str, str]]:
+        """Проверить список имён параллельно.
 
         :param usernames: имена без @.
+        :param workers: сколько запросов делать одновременно.
         :param on_result: функция(username, status) — вызывается после каждой проверки.
         :return: список пар (username, status) только для FREE.
         """
         free: list[tuple[str, str]] = []
-        for index, username in enumerate(usernames):
-            status = self.check(username)
-            if on_result:
-                on_result(username, status)
-            if status == FREE:
-                free.append((username, FREE))
-            if index + 1 < len(usernames):
-                self._sleep(self.delay)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futures = {pool.submit(self.check, username): username for username in usernames}
+            for future in as_completed(futures):
+                username = futures[future]
+                try:
+                    status = future.result()
+                except Exception:
+                    status = ERROR
+                if on_result:
+                    on_result(username, status)
+                if status == FREE:
+                    free.append((username, FREE))
         return free
 
 

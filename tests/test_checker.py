@@ -45,6 +45,7 @@ def test_free_chat_not_found(monkeypatch):
         raise _http_error(400, body)
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("app.checker._preview_on_t_me", lambda *a, **k: False)
     assert make_checker().check("baka") == FREE
 
 
@@ -56,7 +57,20 @@ def test_free_user_not_found(monkeypatch):
         raise _http_error(400, body)
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("app.checker._preview_on_t_me", lambda *a, **k: False)
     assert make_checker().check("baka") == FREE
+
+
+def test_t_me_preview_means_taken(monkeypatch):
+    """getChat говорит «свободно», но t.me показывает превью — занято."""
+    body = json.dumps({"ok": False, "description": "Bad Request: chat not found"})
+
+    def fake_urlopen(*args, **kwargs):
+        raise _http_error(400, body)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("app.checker._preview_on_t_me", lambda *a, **k: True)
+    assert make_checker().check("baka") == TAKEN
 
 
 def test_retry_after_429(monkeypatch):
@@ -73,6 +87,7 @@ def test_retry_after_429(monkeypatch):
         )
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("app.checker._preview_on_t_me", lambda *a, **k: False)
     checker = make_checker(sleep=calls["sleep"].append)
     assert checker.check("baka") == FREE
     assert calls["sleep"], "должна быть пауза перед повтором"
@@ -99,15 +114,17 @@ def test_other_http_error_gives_error(monkeypatch):
 
 def test_check_many_returns_only_free(monkeypatch):
     """check_many возвращает только свободные и зовёт on_result."""
-    statuses = iter([FREE, TAKEN, FREE])
+    statuses = {"aaa": FREE, "bbb": TAKEN, "ccc": FREE}
 
     def fake_check(self, username):
-        return next(statuses)
+        return statuses[username]
 
     monkeypatch.setattr(UsernameChecker, "check", fake_check)
     seen = []
-    free = make_checker().check_many(["aaa", "bbb", "ccc"], on_result=lambda u, s: seen.append((u, s)))
-    assert [u for u, _ in free] == ["aaa", "ccc"]
+    free = make_checker().check_many(
+        ["aaa", "bbb", "ccc"], workers=2, on_result=lambda u, s: seen.append((u, s))
+    )
+    assert {u for u, _ in free} == {"aaa", "ccc"}
     assert len(seen) == 3
 
 
