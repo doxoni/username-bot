@@ -1,0 +1,15 @@
+# Секреты — никогда в Git
+token.txt
+.env
+.envv
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Логи
+*.log
