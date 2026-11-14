@@ -47,7 +47,12 @@ from app.fragment import (
     summary as fragment_summary,
 )
 from app.generator import generate
-from app.mtproto_check import SESSION_PATH, check_many as mtproto_check_many, make_client
+from app.mtproto_check import (
+    SESSION_PATH,
+    FloodLimited,
+    check_many as mtproto_check_many,
+    make_client,
+)
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -143,10 +148,19 @@ def _mtproto_ready() -> bool:
         return False
 
 
-async def _get_mtproto():
-    """Вернуть общий запущенный клиент MTProto или None."""
+def _mtproto_blocked_for(context: ContextTypes.DEFAULT_TYPE) -> float:
+    """Сколько секунд ещё нельзя проверять через MTProto (0 — можно)."""
+    until = context.user_data.get("mtp_blocked_until", 0.0)
+    return max(0.0, until - time.monotonic())
+
+
+async def _get_mtproto(context: ContextTypes.DEFAULT_TYPE):
+    """Вернуть общий запущенный клиент MTProto или None.
+
+    None — если вход не настроен или Telegram придержал метод.
+    """
     global _mtproto_client
-    if not _mtproto_ready():
+    if not _mtproto_ready() or _mtproto_blocked_for(context) > 0:
         return None
     if _mtproto_client is not None and _mtproto_client.is_connected():
         return _mtproto_client
@@ -210,8 +224,16 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     context.user_data["stop"] = False
     context.user_data["seen"] = set()
 
-    mtproto_client = await _get_mtproto()
+    mtproto_client = await _get_mtproto(context)
     precise = mtproto_client is not None
+    blocked_for = _mtproto_blocked_for(context)
+    if blocked_for > 0:
+        await _send(
+            context,
+            message.chat_id,
+            "⚠ MTProto придержан, проверяю через t.me "
+            f"(ещё {blocked_for / 3600:.1f} ч). Часть имён может быть призраками.",
+        )
 
     # Сообщение с прогрессом. Если Telegram не ответил сразу — пробуем
     # ещё раз, иначе поиск оборвётся, не успев начаться.
@@ -244,7 +266,25 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     try:
         while not context.user_data.get("stop"):
             names = generate(length, BATCH_SIZE)
-            free = await _check_batch(names, mtproto_client)
+            try:
+                free = await _check_batch(names, mtproto_client)
+            except FloodLimited as exc:
+                # Придержка — не «занято». Запоминаем срок и дальше
+                # проверяем через t.me, пока Telegram не отпустит.
+                context.user_data["mtp_blocked_until"] = (
+                    time.monotonic() + exc.seconds + 60
+                )
+                mtproto_client = None
+                precise = False
+                logger.warning("MTProto придержан на %d с", exc.seconds)
+                await _send(
+                    context,
+                    message.chat_id,
+                    "⚠ Telegram придержал точные проверки "
+                    f"на {exc.seconds / 3600:.1f} ч. Дальше проверяю через t.me — "
+                    "часть имён может оказаться призраками.",
+                )
+                free = await _check_batch(names, None)
             checked += len(names)
 
             fresh = [name for name in free if name not in context.user_data["seen"]]
@@ -268,7 +308,13 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
 
             if time.monotonic() - last_progress >= PROGRESS_EVERY:
                 last_progress = time.monotonic()
-                mode = "MTProto" if precise else "t.me (возможны призраки)"
+                blocked = _mtproto_blocked_for(context)
+                if precise:
+                    mode = "MTProto"
+                elif blocked > 0:
+                    mode = f"t.me (MTProto придержан ещё {blocked / 3600:.1f} ч)"
+                else:
+                    mode = "t.me (возможны призраки)"
                 try:
                     if status_message is not None:
                         await status_message.edit_text(

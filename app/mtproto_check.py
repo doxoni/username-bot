@@ -75,20 +75,36 @@ def make_client():
     return TelegramClient(str(SESSION_PATH), api_id, api_hash)
 
 
+class FloodLimited(Exception):
+    """Telegram придержал проверку имён: метод временно недоступен.
+
+    Не «имя занято», а «мы не знаем» — и это нельзя путать: иначе бот
+    бодро считает занятым всё подряд и молчит о блокировке.
+    """
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__(f"Telegram придержал проверку имён на {seconds} с")
+        self.seconds = seconds
+
+
 async def is_free(client, username: str) -> bool:
     """Свободно ли имя по мнению Telegram (account.checkUsername).
 
     Ошибки Telegram (имя занято, невалидно, «можно купить») означают,
     что поставить его нельзя — считаем это «не свободно».
+    Придержка (FloodWaitError) — не ответ, её пропускаем наружу.
 
     :param client: уже запущенный клиент Telethon.
     :param username: имя без @.
+    :raises FloodWaitError: Telegram придержал метод, ответа нет.
     """
-    from telethon.errors import RPCError
+    from telethon.errors import FloodWaitError, RPCError
     from telethon.tl.functions.account import CheckUsernameRequest
 
     try:
         return bool(await client(CheckUsernameRequest(username)))
+    except FloodWaitError:
+        raise
     except RPCError:
         return False
 
@@ -110,12 +126,18 @@ async def check_many(
     :param on_result: функция(username, ok) — вызывается после каждой проверки.
     :param delay: пауза между запросами, секунды.
     :param sleep: функция паузы (подменяется в тестах).
+    :raises FloodLimited: Telegram придержал метод, проверять нельзя.
     """
+    from telethon.errors import FloodWaitError
+
     free: list[str] = []
     last = len(usernames) - 1
     for index, username in enumerate(usernames):
         try:
             ok = await is_free(client, username)
+        except FloodWaitError as exc:
+            # Придержку не превращаем в «занято»: прерываем пачку.
+            raise FloodLimited(exc.seconds) from exc
         except Exception as exc:
             logger.warning("Не проверил @%s: %s", username, exc)
             ok = False
