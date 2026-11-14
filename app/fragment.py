@@ -1,0 +1,127 @@
+# -*- coding: utf-8 -*-
+"""Данные с аукциона Fragment (fragment.com).
+
+Страница поиска https://fragment.com/?query=<префикс> отдаёт список
+юзернеймов, начинающихся с этого префикса, с ценой и статусом:
+  * «Sale price»   — за сколько имя уже продано;
+  * «Minimum bid»  — текущая минимальная ставка (сколько стоит сейчас);
+  * статус Sold / Available.
+
+Авторизация не нужна: данные видны в HTML без входа.
+"""
+
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SEARCH_URL = "https://fragment.com/?query={query}"
+USER_AGENT = "Mozilla/5.0"
+
+_ROW_RE = re.compile(r'<tr class="tm-row-selectable">(.*?)</tr>', re.S)
+_NAME_RE = re.compile(r'tm-value">([^<]+)<')
+_PRICE_RE = re.compile(r'icon-ton">([^<]+)<')
+_KIND_RE = re.compile(r'table-cell-desc">(Sale price|Minimum bid)<')
+_STATUS_RE = re.compile(r'tm-status-(?:unavail|avail)">([^<]+)<')
+_DATE_RE = re.compile(r'<time datetime="([^"]+)"')
+
+SALE_PRICE = "Sale price"
+MIN_BID = "Minimum bid"
+
+
+class Record:
+    """Одна запись с Fragment: имя, цена, тип цены, статус."""
+
+    __slots__ = ("name", "price", "kind", "status", "date")
+
+    def __init__(self, name, price, kind, status, date):
+        self.name = name
+        self.price = price
+        self.kind = kind
+        self.status = status
+        self.date = date
+
+    def __repr__(self) -> str:
+        return f"Record({self.name!r}, {self.price}, {self.kind!r}, {self.status!r})"
+
+
+def _parse_price(text: str) -> float | None:
+    """«6,017» -> 6017.0; «-» -> None."""
+    cleaned = text.replace(",", "").replace(" ", "").strip()
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _parse_row(body: str) -> Record | None:
+    """Разобрать одну карточку из HTML."""
+    name_match = _NAME_RE.search(body)
+    if not name_match:
+        return None
+    name = name_match.group(1).strip().lstrip("@")
+    if not name:
+        return None
+
+    price_match = _PRICE_RE.search(body)
+    price = _parse_price(price_match.group(1)) if price_match else None
+
+    kind_match = _KIND_RE.search(body)
+    kind = kind_match.group(1) if kind_match else ""
+
+    status_match = _STATUS_RE.search(body)
+    status = status_match.group(1).strip() if status_match else ""
+
+    date_match = _DATE_RE.search(body)
+    date = date_match.group(1) if date_match else ""
+
+    return Record(name, price, kind, status, date)
+
+
+def fetch(query: str, timeout: float = 15.0) -> list[Record]:
+    """Вернуть записи со страницы поиска Fragment по префиксу."""
+    url = SEARCH_URL.format(query=urllib.parse.quote(query))
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            html = resp.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return []
+
+    records = []
+    for match in _ROW_RE.finditer(html):
+        record = _parse_row(match.group(1))
+        if record:
+            records.append(record)
+    return records
+
+
+def find_similar(name: str, prefix_len: int = 4, limit: int = 20) -> list[Record]:
+    """Найти на Fragment имена, похожие на name (по первым prefix_len буквам)."""
+    prefix = name[:prefix_len]
+    if len(prefix) < 2:
+        return []
+    records = fetch(prefix)
+    return records[:limit]
+
+
+def average_price(records: list[Record], kind: str = SALE_PRICE) -> float | None:
+    """Средняя цена записей нужного типа (по умолчанию — проданных)."""
+    prices = [r.price for r in records if r.kind == kind and r.price is not None]
+    if not prices:
+        return None
+    return round(sum(prices) / len(prices), 2)
+
+
+def summary(name: str, prefix_len: int = 4, limit: int = 20) -> dict:
+    """Собрать сводку по похожим именам для вывода в чат."""
+    records = find_similar(name, prefix_len=prefix_len, limit=limit)
+    sold = [r for r in records if r.kind == SALE_PRICE]
+    current = [r for r in records if r.kind == MIN_BID]
+    return {
+        "records": records,
+        "sold": sold,
+        "current": current,
+        "avg_sold": average_price(records, SALE_PRICE),
+        "avg_current": average_price(records, MIN_BID),
+    }

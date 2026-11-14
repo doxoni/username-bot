@@ -33,6 +33,7 @@ from app.config import (
     PROGRESS_EVERY,
     load_token,
 )
+from app.fragment import MIN_BID, SALE_PRICE, summary as fragment_summary
 from app.generator import generate
 
 logging.basicConfig(
@@ -58,6 +59,35 @@ WELCOME = (
 )
 
 PROGRESS_TEXT = "Проверено {checked} — занято {taken}, свободных {found}. Ищу дальше…"
+
+
+def _fmt_price(value: float | None) -> str:
+    """Цена для вывода: 6017.0 -> «6017»."""
+    if value is None:
+        return "—"
+    return f"{value:,.0f}".replace(",", " ")
+
+
+def _describe(name: str, info: dict | None) -> str:
+    """Собрать текст про найденное имя: похожие на Fragment и цены."""
+    lines = [f"Свободное: @{name}"]
+    if not info or not info.get("records"):
+        return lines[0]
+
+    lines.append("Похожие на Fragment:")
+    for record in info["records"][:6]:
+        if record.kind == SALE_PRICE:
+            lines.append(f"• @{record.name} — {_fmt_price(record.price)} TON (продан)")
+        elif record.kind == MIN_BID:
+            lines.append(f"• @{record.name} — {_fmt_price(record.price)} TON (сейчас)")
+        else:
+            lines.append(f"• @{record.name} — {_fmt_price(record.price)} TON")
+
+    if info.get("avg_sold") is not None:
+        lines.append(f"Средняя цена продаж: {_fmt_price(info['avg_sold'])} TON")
+    elif info.get("avg_current") is not None:
+        lines.append(f"Средняя цена сейчас: {_fmt_price(info['avg_current'])} TON")
+    return "\n".join(lines)
 
 
 async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: int) -> None:
@@ -95,10 +125,11 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
             if fresh:
                 context.user_data["seen"].update(name for name, _ in fresh)
                 found += len(fresh)
-                lines = "\n".join(f"@{name}" for name, _ in fresh)
-                await context.bot.send_message(
-                    chat_id=message.chat_id, text=f"Свободное ({len(fresh)}):\n{lines}"
-                )
+                for name, _ in fresh:
+                    info = await asyncio.to_thread(fragment_summary, name)
+                    await context.bot.send_message(
+                        chat_id=message.chat_id, text=_describe(name, info)
+                    )
 
             if time.monotonic() - last_progress >= PROGRESS_EVERY:
                 last_progress = time.monotonic()
