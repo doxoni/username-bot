@@ -30,7 +30,6 @@ from telegram.ext import (
 from app.checker import FREE, UsernameChecker
 from app.config import (
     BATCH_SIZE,
-    MAX_CHECKS,
     PROGRESS_EVERY,
     load_token,
 )
@@ -58,63 +57,68 @@ WELCOME = (
     "туда попадают только уже занятые имена."
 )
 
-PROGRESS_TEXT = "Проверено {checked} имён — пока всё занято, ищу дальше…"
-NOT_FOUND_TEXT = (
-    "Проверил {checked} имён — свободных не нашлось.\n"
-    "Попробуй «6 символов»: там вариантов больше."
-)
+PROGRESS_TEXT = "Проверено {checked} — занято {taken}, свободных {found}. Ищу дальше…"
 
 
 async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: int) -> None:
-    """Искать свободное имя, пока не найдём, и отправить его в чат."""
+    """Крутить поиск, пока пользователь не нажмёт «Стоп».
+
+    Найденные свободные имена сразу присылаем в чат, поиск не прерываем.
+    """
     message = update.message
     if message is None:
         return
     if context.user_data.get("busy"):
-        await message.reply_text("Идёт поиск, подожди или нажми «Стоп».")
+        await message.reply_text("Поиск уже идёт. Останови кнопкой «Стоп».")
         return
 
     context.user_data["busy"] = True
     context.user_data["stop"] = False
+    context.user_data["seen"] = set()
     checker = UsernameChecker(load_token())
-    status_message = await message.reply_text("Ищу свободное имя…", reply_markup=STOP_MARKUP)
+    status_message = await message.reply_text("Ищу…", reply_markup=STOP_MARKUP)
     checked = 0
+    found = 0
     last_progress = time.monotonic()
 
     try:
-        while checked < MAX_CHECKS:
-            if context.user_data.get("stop"):
-                await status_message.edit_text("Остановлено.")
-                return
-
+        while not context.user_data.get("stop"):
             names = generate(length, BATCH_SIZE)
             free = await asyncio.to_thread(checker.check_many, names)
             checked += len(names)
 
-            if free:
-                # Перепроверяем найденное, чтобы не присылать занятые.
-                free = await asyncio.to_thread(
-                    checker.check_many, [name for name, _ in free]
+            # Перепроверяем найденное, чтобы не присылать занятые.
+            free = await asyncio.to_thread(
+                checker.check_many, [name for name, _ in free if name not in context.user_data["seen"]]
+            )
+            fresh = [(name, status) for name, status in free if name not in context.user_data["seen"]]
+            if fresh:
+                context.user_data["seen"].update(name for name, _ in fresh)
+                found += len(fresh)
+                lines = "\n".join(f"@{name}" for name, _ in fresh)
+                await context.bot.send_message(
+                    chat_id=message.chat_id, text=f"Свободное ({len(fresh)}):\n{lines}"
                 )
-                if free:
-                    lines = "\n".join(f"@{name}" for name, _ in free)
-                    await status_message.edit_text(f"Свободные ({len(free)}):\n{lines}")
-                    return
 
             if time.monotonic() - last_progress >= PROGRESS_EVERY:
                 last_progress = time.monotonic()
                 try:
                     await status_message.edit_text(
-                        PROGRESS_TEXT.format(checked=checked), reply_markup=STOP_MARKUP
+                        PROGRESS_TEXT.format(checked=checked, taken=checked - found, found=found),
+                        reply_markup=STOP_MARKUP,
                     )
                 except Exception:
                     # Сообщение не изменилось или устарело — не страшно.
                     pass
-
-        await status_message.edit_text(NOT_FOUND_TEXT.format(checked=checked))
     finally:
         context.user_data["busy"] = False
         context.user_data["stop"] = False
+        try:
+            await status_message.edit_text(
+                f"Остановлено. Проверено {checked}, свободных {found}."
+            )
+        except Exception:
+            pass
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
