@@ -189,6 +189,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
         pass
     checked = 0
     found = 0
+    found_names: list[str] = []
     last_progress = time.monotonic()
 
     try:
@@ -206,6 +207,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
                     if await asyncio.to_thread(_on_fragment, name):
                         continue
                     found += 1
+                    found_names.append(name)
                     info = await asyncio.to_thread(fragment_summary, name)
                     await context.bot.send_message(
                         chat_id=message.chat_id, text=_describe(name, info)
@@ -234,6 +236,12 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
             )
         except Exception:
             pass
+        if found_names:
+            text = "Найденные:\n" + "\n".join(f"@{name}" for name in found_names)
+            try:
+                await message.reply_text(text)
+            except Exception:
+                pass
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
