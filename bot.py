@@ -232,8 +232,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Реакция на кнопки «5 символов» / «6 символов»."""
+    """Реакция на кнопки «5 символов» / «6 символов» и слово «стоп»."""
     text = (update.message.text or "").strip().lower() if update.message else ""
+    if text in ("стоп", "stop", "останови", "хватит"):
+        context.user_data["stop"] = True
+        await update.message.reply_text("Останавливаю…")
+        return
     if text in ("5 символов", "5", "5 symbols"):
         await _search(update, context, 5)
     elif text in ("6 символов", "6", "6 symbols"):
