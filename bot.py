@@ -176,7 +176,17 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     mtproto_client = await _get_mtproto()
     precise = mtproto_client is not None
 
-    status_message = await message.reply_text("Ищу…", reply_markup=STOP_MARKUP)
+    status_message = await message.reply_text("Ищу…")
+    # Пытаемся закрепить сообщение с кнопкой «Стоп». В личном чате Telegram
+    # это запрещено (pin работает только в группах и каналах) — не страшно.
+    try:
+        await context.bot.pin_chat_message(
+            chat_id=message.chat_id,
+            message_id=status_message.message_id,
+            disable_notification=True,
+        )
+    except Exception:
+        pass
     checked = 0
     found = 0
     last_progress = time.monotonic()
@@ -207,8 +217,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
                 try:
                     await status_message.edit_text(
                         PROGRESS_TEXT.format(checked=checked, taken=checked - found, found=found)
-                        + f"\nПроверка: {mode}",
-                        reply_markup=STOP_MARKUP,
+                        + f"\nПроверка: {mode}"
                     )
                 except Exception:
                     # Сообщение не изменилось или устарело — не страшно.
