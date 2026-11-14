@@ -231,6 +231,8 @@ def main() -> None:
         application.add_error_handler(on_error)
         logger.info("Бот запущен")
         application.run_polling(allowed_updates=Update.ALL_TYPES)
+    except KeyboardInterrupt:
+        logger.info("Бот остановлен")
     finally:
         loop.close()
 
