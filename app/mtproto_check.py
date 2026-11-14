@@ -32,18 +32,34 @@ def _load_keys() -> tuple[int, str]:
     api_hash = os.environ.get("TELETHON_API_HASH", "").strip()
     if not api_id or not api_hash:
         if KEYS_FILE.exists():
-            # Формат: первая строка — api_id, вторая — api_hash.
-            lines = KEYS_FILE.read_text(encoding="utf-8").splitlines()
-            if len(lines) >= 2:
-                api_id = api_id or lines[0].strip()
-                api_hash = api_hash or lines[1].strip()
-    if not api_id or not api_hash:
+            # Понимает и «123 / hash», и «api_id 123» / «api_hash ...».
+            for line in KEYS_FILE.read_text(encoding="utf-8").splitlines():
+                parts = line.replace(":", " ").split()
+                if not parts:
+                    continue
+                head = parts[0].lower()
+                if head in ("api_id", "api", "id") and len(parts) > 1:
+                    api_id = api_id or parts[-1]
+                elif head in ("api_hash", "hash") and len(parts) > 1:
+                    api_hash = api_hash or parts[-1]
+                elif api_id is None or not api_id:
+                    api_id = parts[-1]
+                elif not api_hash:
+                    api_hash = parts[-1]
+    if not api_id or not api_hash or api_id == "api_id" or api_hash == "api_hash":
         raise RuntimeError(
             "Нет ключей MTProto. Получи api_id и api_hash на https://my.telegram.org "
-            "и положи их в mtproto_keys.txt (две строки) или в переменные окружения "
-            "TELETHON_API_ID и TELETHON_API_HASH."
+            "и впиши их в mtproto_keys.txt (две строки: число и строка) "
+            "или в переменные окружения TELETHON_API_ID и TELETHON_API_HASH."
         )
-    return int(api_id), api_hash
+    try:
+        api_id_int = int(api_id)
+    except ValueError:
+        raise RuntimeError(
+            f"api_id должен быть числом, а в файле «{api_id}». "
+            "Получи его на https://my.telegram.org."
+        )
+    return api_id_int, api_hash
 
 
 def make_client():
