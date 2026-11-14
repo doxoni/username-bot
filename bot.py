@@ -98,12 +98,19 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def main() -> None:
     """Запустить бота в режиме long polling."""
-    application = Application.builder().token(load_token()).build()
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(MessageHandler(filters.Regex(r"^(5|6)(\s*символ.*)?$"), on_text))
-    application.add_error_handler(on_error)
-    logger.info("Бот запущен")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    # Python 3.14: get_event_loop() больше не создаёт loop сам,
+    # поэтому создаём и ставим его явно до запуска бота.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        application = Application.builder().token(load_token()).build()
+        application.add_handler(CommandHandler("start", start))
+        application.add_handler(MessageHandler(filters.Regex(r"^(5|6)(\s*символ.*)?$"), on_text))
+        application.add_error_handler(on_error)
+        logger.info("Бот запущен")
+        application.run_polling(allowed_updates=Update.ALL_TYPES)
+    finally:
+        loop.close()
 
 
 if __name__ == "__main__":
