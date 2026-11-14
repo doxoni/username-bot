@@ -57,6 +57,13 @@ KEYBOARD = ReplyKeyboardMarkup(
     one_time_keyboard=False,
 )
 
+# Клавиатура покоя: после остановки «Стоп» не нужен.
+KEYBOARD_IDLE = ReplyKeyboardMarkup(
+    [["5 символов", "6 символов"]],
+    resize_keyboard=True,
+    one_time_keyboard=False,
+)
+
 STOP_MARKUP = InlineKeyboardMarkup([[InlineKeyboardButton("Стоп", callback_data="stop")]])
 
 WELCOME = (
@@ -238,10 +245,13 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
             pass
         if found_names:
             text = "Найденные:\n" + "\n".join(f"@{name}" for name in found_names)
-            try:
-                await message.reply_text(text)
-            except Exception:
-                pass
+        else:
+            text = "Ничего не нашёл."
+        text += "\n\nВыбери длину для нового поиска."
+        try:
+            await message.reply_text(text, reply_markup=KEYBOARD_IDLE)
+        except Exception:
+            pass
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
