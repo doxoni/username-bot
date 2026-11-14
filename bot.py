@@ -33,7 +33,12 @@ from app.config import (
     PROGRESS_EVERY,
     load_token,
 )
-from app.fragment import MIN_BID, SALE_PRICE, summary as fragment_summary
+from app.fragment import (
+    MIN_BID,
+    SALE_PRICE,
+    fetch as fragment_fetch,
+    summary as fragment_summary,
+)
 from app.generator import generate
 
 logging.basicConfig(
@@ -66,6 +71,15 @@ def _fmt_price(value: float | None) -> str:
     if value is None:
         return "—"
     return f"{value:,.0f}".replace(",", " ")
+
+
+def _on_fragment(name: str) -> bool:
+    """Есть ли точное имя на аукционе Fragment (признак занятого имени)."""
+    try:
+        records = fragment_fetch(name)
+    except Exception:
+        return False
+    return any(record.name == name for record in records)
 
 
 def _describe(name: str, info: dict | None) -> str:
@@ -124,8 +138,12 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
             fresh = [(name, status) for name, status in free if name not in context.user_data["seen"]]
             if fresh:
                 context.user_data["seen"].update(name for name, _ in fresh)
-                found += len(fresh)
                 for name, _ in fresh:
+                    # Занятые на Fragment в чат не попадают: там только
+                    # зарегистрированные имена, даже если Bot API ошибся.
+                    if await asyncio.to_thread(_on_fragment, name):
+                        continue
+                    found += 1
                     info = await asyncio.to_thread(fragment_summary, name)
                     await context.bot.send_message(
                         chat_id=message.chat_id, text=_describe(name, info)
