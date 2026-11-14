@@ -2,6 +2,9 @@
 token.txt
 .env
 .envv
+mtproto_keys.txt
+mtproto_session.session
+mtproto_session.session-journal
 
 # Python
 __pycache__/

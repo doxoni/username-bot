@@ -40,6 +40,7 @@ from app.fragment import (
     summary as fragment_summary,
 )
 from app.generator import generate
+from app.mtproto_check import SESSION_PATH, check_many as mtproto_check_many, make_client
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -107,6 +108,30 @@ def _describe(name: str, info: dict | None) -> str:
     return "\n".join(lines)
 
 
+def _mtproto_ready() -> bool:
+    """Настроен ли вход в MTProto (ключи есть и сессия сохранена)."""
+    if not SESSION_PATH.with_suffix(".session").exists():
+        return False
+    try:
+        from app.mtproto_check import _load_keys
+
+        _load_keys()
+        return True
+    except Exception:
+        return False
+
+
+def _check_batch(usernames: list[str], mtproto_client) -> list[str]:
+    """Проверить пачку: MTProto, если настроен, иначе t.me.
+
+    :return: список свободных имён (без @).
+    """
+    if mtproto_client is not None:
+        return mtproto_check_many(mtproto_client, usernames)
+    checker = UsernameChecker()
+    return [name for name, _ in checker.check_many(usernames)]
+
+
 async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: int) -> None:
     """Крутить поиск, пока пользователь не нажмёт «Стоп».
 
@@ -122,7 +147,17 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     context.user_data["busy"] = True
     context.user_data["stop"] = False
     context.user_data["seen"] = set()
-    checker = UsernameChecker()
+
+    mtproto_client = None
+    if _mtproto_ready():
+        try:
+            mtproto_client = await asyncio.to_thread(make_client)
+            await asyncio.to_thread(mtproto_client.start)
+        except Exception:
+            logger.exception("Не удалось войти в MTProto, проверяю через t.me")
+            mtproto_client = None
+    precise = mtproto_client is not None
+
     status_message = await message.reply_text("Ищу…", reply_markup=STOP_MARKUP)
     checked = 0
     found = 0
@@ -131,13 +166,13 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     try:
         while not context.user_data.get("stop"):
             names = generate(length, BATCH_SIZE)
-            free = await asyncio.to_thread(checker.check_many, names)
+            free = await asyncio.to_thread(_check_batch, names, mtproto_client)
             checked += len(names)
 
-            fresh = [(name, status) for name, status in free if name not in context.user_data["seen"]]
+            fresh = [name for name in free if name not in context.user_data["seen"]]
             if fresh:
-                context.user_data["seen"].update(name for name, _ in fresh)
-                for name, _ in fresh:
+                context.user_data["seen"].update(fresh)
+                for name in fresh:
                     # Занятые на Fragment в чат не попадают: там только
                     # зарегистрированные имена, даже если Bot API ошибся.
                     if await asyncio.to_thread(_on_fragment, name):
@@ -150,9 +185,11 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
 
             if time.monotonic() - last_progress >= PROGRESS_EVERY:
                 last_progress = time.monotonic()
+                mode = "MTProto" if precise else "t.me (возможны призраки)"
                 try:
                     await status_message.edit_text(
-                        PROGRESS_TEXT.format(checked=checked, taken=checked - found, found=found),
+                        PROGRESS_TEXT.format(checked=checked, taken=checked - found, found=found)
+                        + f"\nПроверка: {mode}",
                         reply_markup=STOP_MARKUP,
                     )
                 except Exception:
@@ -162,6 +199,11 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
         logger.exception("Ошибка в поиске")
         await message.reply_text("Что-то пошло не так, поиск остановлен. Попробуй ещё раз.")
     finally:
+        if mtproto_client is not None:
+            try:
+                await asyncio.to_thread(mtproto_client.disconnect)
+            except Exception:
+                pass
         context.user_data["busy"] = False
         context.user_data["stop"] = False
         try:
