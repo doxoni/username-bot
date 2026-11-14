@@ -76,14 +76,6 @@ def _fmt_price(value: float | None) -> str:
     return f"{value:,.0f}".replace(",", " ")
 
 
-def _fmt_wait(seconds: float) -> str:
-    """Время бана: 84856 -> «23 ч 54 мин»."""
-    minutes = int(seconds // 60)
-    if minutes < 60:
-        return f"{minutes} мин"
-    return f"{minutes // 60} ч {minutes % 60:02d} мин"
-
-
 def _on_fragment(name: str) -> bool:
     """Есть ли точное имя на аукционе Fragment (признак занятого имени)."""
     try:
@@ -130,7 +122,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     context.user_data["busy"] = True
     context.user_data["stop"] = False
     context.user_data["seen"] = set()
-    checker = UsernameChecker(load_token())
+    checker = UsernameChecker()
     status_message = await message.reply_text("Ищу…", reply_markup=STOP_MARKUP)
     checked = 0
     found = 0
@@ -141,15 +133,6 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
             names = generate(length, BATCH_SIZE)
             free = await asyncio.to_thread(checker.check_many, names)
             checked += len(names)
-
-            # Telegram устроил бан: дальше проверять бессмысленно.
-            if checker.flood:
-                await message.reply_text(
-                    "Telegram ограничил запросы, поиск остановлен.\n"
-                    "Причина: слишком много проверок подряд.\n"
-                    f"Попробуй снова через {_fmt_wait(checker.flood)}."
-                )
-                break
 
             fresh = [(name, status) for name, status in free if name not in context.user_data["seen"]]
             if fresh:
@@ -226,7 +209,7 @@ async def check_one(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Использование: /check <username>")
         return
     username = context.args[0].lstrip("@")
-    status = await asyncio.to_thread(UsernameChecker(load_token()).check, username)
+    status = await asyncio.to_thread(UsernameChecker().check, username)
     await update.message.reply_text(f"@{username}: {status}")
 
 

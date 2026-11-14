@@ -1,35 +1,27 @@
 # -*- coding: utf-8 -*-
-"""Проверка занятости телеграм-юзернеймов через Bot API.
+"""Проверка занятости телеграм-юзернеймов через t.me.
 
-Логика: запрос getChat по @username.
-  * Telegram ответил данными чата — имя занято;
-  * ответ «chat not found» — имя свободно (и на аукционе Fragment
-    его быть не может: туда попадают только зарегистрированные имена);
-  * 429 «too many requests» — ждём retry_after и повторяем.
+Bot API getChat для несуществующих имён Telegram считает подбором и
+выдаёт бан на сутки (429 с retry_after ~85000 секунд). Поэтому
+проверяем страницу t.me/<username>:
+  * есть превью (tgme_page_title) — имя занято;
+  * превью нет — свободно;
+  * сеть подвела — ERROR.
+
+Страница отдаётся без авторизации, лимиты на неё мягкие.
 """
 
-import json
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from app.config import CHECK_DELAY, CHECK_WORKERS, MAX_RETRIES, MAX_WAIT, REQUEST_TIMEOUT
-
-API_URL = "https://api.telegram.org/bot{token}/getChat?chat_id={chat_id}"
+from app.config import CHECK_DELAY, CHECK_WORKERS, REQUEST_TIMEOUT
 
 FREE = "free"
 TAKEN = "taken"
 ERROR = "error"
-
-
-class FloodWait(Exception):
-    """Telegram попросил ждать слишком долго — это бан, а не пауза."""
-
-    def __init__(self, retry_after: float) -> None:
-        super().__init__(f"Telegram ограничил запросы на {retry_after:.0f} с")
-        self.retry_after = retry_after
 
 
 def _preview_on_t_me(username: str, timeout: float = REQUEST_TIMEOUT) -> bool | None:
@@ -54,64 +46,27 @@ def _preview_on_t_me(username: str, timeout: float = REQUEST_TIMEOUT) -> bool | 
 
 
 class UsernameChecker:
-    """Проверяет юзернеймы через Bot API Telegram."""
+    """Проверяет юзернеймы через страницу t.me."""
 
     def __init__(
         self,
-        token: str,
         delay: float = CHECK_DELAY,
         timeout: float = REQUEST_TIMEOUT,
-        retries: int = MAX_RETRIES,
         sleep=time.sleep,
     ) -> None:
-        self.token = token
         self.delay = delay
         self.timeout = timeout
-        self.retries = retries
         self._sleep = sleep
-        # Если Telegram устроил бан, сюда попадёт число секунд.
-        self.flood: float | None = None
 
     # ---------- Один запрос ----------
 
     def check(self, username: str) -> str:
         """Вернуть FREE, TAKEN или ERROR для одного юзернейма."""
-        url = API_URL.format(
-            token=self.token,
-            chat_id=urllib.parse.quote("@" + username.lstrip("@")),
-        )
-        for attempt in range(self.retries):
-            try:
-                with urllib.request.urlopen(url, timeout=self.timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8", "replace"))
-                if data.get("ok"):
-                    return TAKEN
-                return ERROR
-            except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", "replace")
-                if exc.code == 429:
-                    wait = _retry_after(body) or self.delay * (attempt + 1) * 2
-                    if wait > MAX_WAIT:
-                        # Долгий бан: не засыпаем, а сообщаем наверх.
-                        raise FloodWait(wait)
-                    self._sleep(wait)
-                    continue
-                if exc.code == 400 and ("chat not found" in body or "user not found" in body):
-                    # Telegram не нашёл чат — обычно имя свободно.
-                    # Перепроверяем через t.me: если там есть превью,
-                    # имя на самом деле занято (Bot API иногда ошибается).
-                    if _preview_on_t_me(username, self.timeout):
-                        return TAKEN
-                    return FREE
-                return ERROR
-            except (urllib.error.URLError, TimeoutError, OSError):
-                # Сеть подвела: пробуем ещё раз.
-                if attempt + 1 < self.retries:
-                    self._sleep(self.delay * (attempt + 1))
-                    continue
-                return ERROR
-            except ValueError:
-                return ERROR
+        preview = _preview_on_t_me(username, self.timeout)
+        if preview is True:
+            return TAKEN
+        if preview is False:
+            return FREE
         return ERROR
 
     # ---------- Пачка имён ----------
@@ -127,40 +82,19 @@ class UsernameChecker:
         :return: список пар (username, status) только для FREE.
         """
         free: list[tuple[str, str]] = []
-        flood: float | None = None
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futures = {pool.submit(self.check, username): username for username in usernames}
             for future in as_completed(futures):
                 username = futures[future]
                 try:
                     status = future.result()
-                except FloodWait as exc:
-                    # Бан: дальше проверять бессмысленно, останавливаем пачку.
-                    flood = exc.retry_after
-                    for pending in futures:
-                        pending.cancel()
-                    break
                 except Exception:
                     status = ERROR
                 if on_result:
                     on_result(username, status)
                 if status == FREE:
                     free.append((username, FREE))
-                # Пауза между запросами — защита от лимита Telegram.
+                # Пауза между запросами — защита от лимита t.me.
                 if self.delay:
                     self._sleep(self.delay)
-        self.flood = flood
         return free
-
-
-def _retry_after(body: str) -> float | None:
-    """Вытащить retry_after из ответа 429."""
-    try:
-        data = json.loads(body)
-    except ValueError:
-        return None
-    params = data.get("parameters") or {}
-    value = params.get("retry_after")
-    if isinstance(value, (int, float)) and value >= 0:
-        return float(value) + 0.3
-    return None
