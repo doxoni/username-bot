@@ -7,7 +7,7 @@ import urllib.error
 
 import pytest
 
-from app.checker import ERROR, FREE, TAKEN, UsernameChecker, _retry_after
+from app.checker import ERROR, FREE, TAKEN, FloodWait, UsernameChecker, _retry_after
 
 
 class FakeResponse(io.BytesIO):
@@ -103,6 +103,21 @@ def test_network_error_gives_error(monkeypatch):
     assert make_checker().check("baka") == ERROR
 
 
+def test_flood_wait_is_not_slept(monkeypatch):
+    """Долгий бан: бот не спит, а поднимает FloodWait."""
+    body = json.dumps({"ok": False, "parameters": {"retry_after": 100}})
+    calls = {"sleep": []}
+
+    def fake_urlopen(*args, **kwargs):
+        raise _http_error(429, body)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    checker = make_checker(sleep=calls["sleep"].append)
+    with pytest.raises(FloodWait):
+        checker.check("baka")
+    assert calls["sleep"] == [], "при бане спать нельзя"
+
+
 def test_other_http_error_gives_error(monkeypatch):
     """Неожиданный код ответа — ERROR."""
     def fake_urlopen(*args, **kwargs):
@@ -126,6 +141,19 @@ def test_check_many_returns_only_free(monkeypatch):
     )
     assert {u for u, _ in free} == {"aaa", "ccc"}
     assert len(seen) == 3
+
+
+def test_check_many_stops_on_flood(monkeypatch):
+    """Бан посреди пачки: останавливаемся и запоминаем время бана."""
+    body = json.dumps({"ok": False, "parameters": {"retry_after": 100}})
+
+    def fake_urlopen(*args, **kwargs):
+        raise _http_error(429, body)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    checker = make_checker()
+    assert checker.check_many(["aaa", "bbb", "ccc"]) == []
+    assert checker.flood is not None
 
 
 def test_retry_after_helper():

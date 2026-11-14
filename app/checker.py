@@ -15,13 +15,21 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from app.config import CHECK_DELAY, CHECK_WORKERS, MAX_RETRIES, REQUEST_TIMEOUT
+from app.config import CHECK_DELAY, CHECK_WORKERS, MAX_RETRIES, MAX_WAIT, REQUEST_TIMEOUT
 
 API_URL = "https://api.telegram.org/bot{token}/getChat?chat_id={chat_id}"
 
 FREE = "free"
 TAKEN = "taken"
 ERROR = "error"
+
+
+class FloodWait(Exception):
+    """Telegram попросил ждать слишком долго — это бан, а не пауза."""
+
+    def __init__(self, retry_after: float) -> None:
+        super().__init__(f"Telegram ограничил запросы на {retry_after:.0f} с")
+        self.retry_after = retry_after
 
 
 def _preview_on_t_me(username: str, timeout: float = REQUEST_TIMEOUT) -> bool | None:
@@ -61,6 +69,8 @@ class UsernameChecker:
         self.timeout = timeout
         self.retries = retries
         self._sleep = sleep
+        # Если Telegram устроил бан, сюда попадёт число секунд.
+        self.flood: float | None = None
 
     # ---------- Один запрос ----------
 
@@ -81,6 +91,9 @@ class UsernameChecker:
                 body = exc.read().decode("utf-8", "replace")
                 if exc.code == 429:
                     wait = _retry_after(body) or self.delay * (attempt + 1) * 2
+                    if wait > MAX_WAIT:
+                        # Долгий бан: не засыпаем, а сообщаем наверх.
+                        raise FloodWait(wait)
                     self._sleep(wait)
                     continue
                 if exc.code == 400 and ("chat not found" in body or "user not found" in body):
@@ -114,18 +127,29 @@ class UsernameChecker:
         :return: список пар (username, status) только для FREE.
         """
         free: list[tuple[str, str]] = []
+        flood: float | None = None
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futures = {pool.submit(self.check, username): username for username in usernames}
             for future in as_completed(futures):
                 username = futures[future]
                 try:
                     status = future.result()
+                except FloodWait as exc:
+                    # Бан: дальше проверять бессмысленно, останавливаем пачку.
+                    flood = exc.retry_after
+                    for pending in futures:
+                        pending.cancel()
+                    break
                 except Exception:
                     status = ERROR
                 if on_result:
                     on_result(username, status)
                 if status == FREE:
                     free.append((username, FREE))
+                # Пауза между запросами — защита от лимита Telegram.
+                if self.delay:
+                    self._sleep(self.delay)
+        self.flood = flood
         return free
 
 

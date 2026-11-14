@@ -45,6 +45,9 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     level=logging.INFO,
 )
+# httpx пишет полный адрес запроса, а в нём токен бота. Приглушаем.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("username-bot")
 
 KEYBOARD = ReplyKeyboardMarkup(
@@ -71,6 +74,14 @@ def _fmt_price(value: float | None) -> str:
     if value is None:
         return "—"
     return f"{value:,.0f}".replace(",", " ")
+
+
+def _fmt_wait(seconds: float) -> str:
+    """Время бана: 84856 -> «23 ч 54 мин»."""
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{minutes} мин"
+    return f"{minutes // 60} ч {minutes % 60:02d} мин"
 
 
 def _on_fragment(name: str) -> bool:
@@ -131,10 +142,15 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
             free = await asyncio.to_thread(checker.check_many, names)
             checked += len(names)
 
-            # Перепроверяем найденное, чтобы не присылать занятые.
-            free = await asyncio.to_thread(
-                checker.check_many, [name for name, _ in free if name not in context.user_data["seen"]]
-            )
+            # Telegram устроил бан: дальше проверять бессмысленно.
+            if checker.flood:
+                await message.reply_text(
+                    "Telegram ограничил запросы, поиск остановлен.\n"
+                    "Причина: слишком много проверок подряд.\n"
+                    f"Попробуй снова через {_fmt_wait(checker.flood)}."
+                )
+                break
+
             fresh = [(name, status) for name, status in free if name not in context.user_data["seen"]]
             if fresh:
                 context.user_data["seen"].update(name for name, _ in fresh)
@@ -159,6 +175,9 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
                 except Exception:
                     # Сообщение не изменилось или устарело — не страшно.
                     pass
+    except Exception:
+        logger.exception("Ошибка в поиске")
+        await message.reply_text("Что-то пошло не так, поиск остановлен. Попробуй ещё раз.")
     finally:
         context.user_data["busy"] = False
         context.user_data["stop"] = False
