@@ -1,5 +1,6 @@
 # Секреты — никогда в Git
 token.txt
+"Текстовый документ.txt"
 .env
 .envv
 mtproto_keys.txt

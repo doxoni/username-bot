@@ -14,10 +14,15 @@ MTProto-метод account.checkUsername даёт честный ответ.
 Сессия сохранится в файл mtproto_session.session — вводить код больше не нужно.
 """
 
+import asyncio
+import logging
 import os
+import random
 from pathlib import Path
 
-from app.config import ROOT_DIR
+from app.config import MTPROTO_DELAY, ROOT_DIR
+
+logger = logging.getLogger("username-bot.mtp")
 
 # Файл сессии Telethon (создаётся при первом входе).
 SESSION_PATH = ROOT_DIR / "mtproto_session"
@@ -70,27 +75,55 @@ def make_client():
     return TelegramClient(str(SESSION_PATH), api_id, api_hash)
 
 
-def is_free(client, username: str) -> bool:
+async def is_free(client, username: str) -> bool:
     """Свободно ли имя по мнению Telegram (account.checkUsername).
+
+    Ошибки Telegram (имя занято, невалидно, «можно купить») означают,
+    что поставить его нельзя — считаем это «не свободно».
 
     :param client: уже запущенный клиент Telethon.
     :param username: имя без @.
     """
+    from telethon.errors import RPCError
     from telethon.tl.functions.account import CheckUsernameRequest
 
-    return bool(client(CheckUsernameRequest(username)))
+    try:
+        return bool(await client(CheckUsernameRequest(username)))
+    except RPCError:
+        return False
 
 
-def check_many(client, usernames: list[str], on_result=None) -> list[str]:
-    """Вернуть список свободных имён из списка (по одному, последовательно)."""
+async def check_many(
+    client,
+    usernames: list[str],
+    on_result=None,
+    delay: float = MTPROTO_DELAY,
+    sleep=asyncio.sleep,
+) -> list[str]:
+    """Вернуть список свободных имён из списка (по одному, последовательно).
+
+    Между запросами держим паузу: Telegram лимитирует account.checkUsername,
+    и без паузы каждый второй запрос уходит в FLOOD_WAIT на 3-30 секунд.
+
+    :param client: уже запущенный клиент Telethon.
+    :param usernames: имена без @.
+    :param on_result: функция(username, ok) — вызывается после каждой проверки.
+    :param delay: пауза между запросами, секунды.
+    :param sleep: функция паузы (подменяется в тестах).
+    """
     free: list[str] = []
-    for username in usernames:
+    last = len(usernames) - 1
+    for index, username in enumerate(usernames):
         try:
-            ok = is_free(client, username)
-        except Exception:
+            ok = await is_free(client, username)
+        except Exception as exc:
+            logger.warning("Не проверил @%s: %s", username, exc)
             ok = False
         if on_result:
             on_result(username, ok)
         if ok:
             free.append(username)
+        # Пауза не нужна после последнего имени — пачку уже проверили.
+        if delay and index < last:
+            await sleep(delay + random.uniform(0, delay / 2))
     return free

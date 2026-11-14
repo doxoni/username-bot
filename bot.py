@@ -18,6 +18,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -26,11 +27,17 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 from app.checker import FREE, UsernameChecker
 from app.config import (
     BATCH_SIZE,
+    BOT_CONNECT_TIMEOUT,
+    BOT_READ_TIMEOUT,
+    BOT_WRITE_TIMEOUT,
     PROGRESS_EVERY,
+    SEND_RETRIES,
+    SEND_RETRY_DELAY,
     load_token,
 )
 from app.fragment import (
@@ -164,6 +171,29 @@ async def _check_batch(usernames: list[str], mtproto_client) -> list[str]:
     return [name for name, _ in await asyncio.to_thread(checker.check_many, usernames)]
 
 
+# ---------- Отправка сообщений ----------
+async def _send(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, **kwargs) -> bool:
+    """Отправить сообщение, повторив при таймауте сети.
+
+    Одиночный сбой сети не должен ронять весь поиск: имя уже проверено,
+    и терять его из-за одного таймаута жалко.
+
+    :return: True, если сообщение ушло.
+    """
+    for attempt in range(1, SEND_RETRIES + 1):
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=text, **kwargs)
+            return True
+        except (TimedOut, NetworkError) as exc:
+            if attempt >= SEND_RETRIES:
+                logger.warning(
+                    "Сообщение не ушло после %d попыток: %s", attempt, exc
+                )
+                return False
+            await asyncio.sleep(SEND_RETRY_DELAY * attempt)
+    return False
+
+
 async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: int) -> None:
     """Крутить поиск, пока пользователь не нажмёт «Стоп».
 
@@ -173,7 +203,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     if message is None:
         return
     if context.user_data.get("busy"):
-        await message.reply_text("Поиск уже идёт. Останови кнопкой «Стоп».")
+        await _send(context, message.chat_id, "Поиск уже идёт. Останови кнопкой «Стоп».")
         return
 
     context.user_data["busy"] = True
@@ -183,17 +213,29 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     mtproto_client = await _get_mtproto()
     precise = mtproto_client is not None
 
-    status_message = await message.reply_text("Ищу…")
+    # Сообщение с прогрессом. Если Telegram не ответил сразу — пробуем
+    # ещё раз, иначе поиск оборвётся, не успев начаться.
+    status_message = None
+    for attempt in range(1, SEND_RETRIES + 1):
+        try:
+            status_message = await message.reply_text("Ищу…")
+            break
+        except (TimedOut, NetworkError) as exc:
+            if attempt >= SEND_RETRIES:
+                logger.warning("Не отправил сообщение о старте поиска: %s", exc)
+            else:
+                await asyncio.sleep(SEND_RETRY_DELAY * attempt)
     # Пытаемся закрепить сообщение с кнопкой «Стоп». В личном чате Telegram
     # это запрещено (pin работает только в группах и каналах) — не страшно.
-    try:
-        await context.bot.pin_chat_message(
-            chat_id=message.chat_id,
-            message_id=status_message.message_id,
-            disable_notification=True,
-        )
-    except Exception:
-        pass
+    if status_message is not None:
+        try:
+            await context.bot.pin_chat_message(
+                chat_id=message.chat_id,
+                message_id=status_message.message_id,
+                disable_notification=True,
+            )
+        except Exception:
+            pass
     checked = 0
     found = 0
     found_names: list[str] = []
@@ -211,36 +253,42 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
                 for name in fresh:
                     # Занятые на Fragment в чат не попадают: там только
                     # зарегистрированные имена, даже если Bot API ошибся.
-                    if await asyncio.to_thread(_on_fragment, name):
-                        continue
+                    try:
+                        if await asyncio.to_thread(_on_fragment, name):
+                            continue
+                        info = await asyncio.to_thread(fragment_summary, name)
+                        text = _describe(name, info)
+                    except Exception:
+                        logger.exception("Не собрал данные по @%s", name)
+                        info = None
+                        text = _describe(name, None)
                     found += 1
                     found_names.append(name)
-                    info = await asyncio.to_thread(fragment_summary, name)
-                    await context.bot.send_message(
-                        chat_id=message.chat_id, text=_describe(name, info)
-                    )
+                    await _send(context, message.chat_id, text)
 
             if time.monotonic() - last_progress >= PROGRESS_EVERY:
                 last_progress = time.monotonic()
                 mode = "MTProto" if precise else "t.me (возможны призраки)"
                 try:
-                    await status_message.edit_text(
-                        PROGRESS_TEXT.format(checked=checked, taken=checked - found, found=found)
-                        + f"\nПроверка: {mode}"
-                    )
+                    if status_message is not None:
+                        await status_message.edit_text(
+                            PROGRESS_TEXT.format(checked=checked, taken=checked - found, found=found)
+                            + f"\nПроверка: {mode}"
+                        )
                 except Exception:
                     # Сообщение не изменилось или устарело — не страшно.
                     pass
     except Exception:
         logger.exception("Ошибка в поиске")
-        await message.reply_text("Что-то пошло не так, поиск остановлен. Попробуй ещё раз.")
+        await _send(context, message.chat_id, "Что-то пошло не так, поиск остановлен. Попробуй ещё раз.")
     finally:
         context.user_data["busy"] = False
         context.user_data["stop"] = False
         try:
-            await status_message.edit_text(
-                f"⏹ Поиск остановлен. Проверено {checked}, свободных {found}."
-            )
+            if status_message is not None:
+                await status_message.edit_text(
+                    f"⏹ Поиск остановлен. Проверено {checked}, свободных {found}."
+                )
         except Exception:
             pass
         if found_names:
@@ -248,10 +296,7 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
         else:
             text = "Ничего не нашёл."
         text += "\n\nВыбери длину для нового поиска."
-        try:
-            await message.reply_text(text, reply_markup=KEYBOARD_IDLE)
-        except Exception:
-            pass
+        await _send(context, message.chat_id, text, reply_markup=KEYBOARD_IDLE)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -311,10 +356,19 @@ def main() -> None:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
+        # Увеличенные таймауты: с дефолтными 5 секундами на подключение
+        # отправка падала с ConnectTimeout при плохой сети.
+        request = HTTPXRequest(
+            connection_pool_size=8,
+            connect_timeout=BOT_CONNECT_TIMEOUT,
+            read_timeout=BOT_READ_TIMEOUT,
+            write_timeout=BOT_WRITE_TIMEOUT,
+        )
         application = (
             Application.builder()
             .token(load_token())
             .concurrent_updates(True)
+            .request(request)
             .build()
         )
         application.add_handler(CommandHandler("start", start))
