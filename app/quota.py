@@ -48,13 +48,22 @@ def _connect():
 
 
 def init_db() -> None:
-    """Создать таблицу квот, если её ещё нет."""
+    """Создать таблицы квот и истории найденных имён."""
     with _connect() as connection:
         connection.execute(
             """CREATE TABLE IF NOT EXISTS quota (
                 user_id     INTEGER PRIMARY KEY,
                 limit_count INTEGER NOT NULL DEFAULT 0,
                 used        INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        # Имена, которые бот уже выдавал: повторно их не предлагаем.
+        # Имя уникально — его получил только один человек.
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS found (
+                name       TEXT PRIMARY KEY,
+                user_id    INTEGER NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )"""
         )
 
@@ -144,6 +153,31 @@ def list_all() -> list[tuple[int, int, int]]:
             "SELECT user_id, limit_count, used FROM quota ORDER BY user_id"
         ).fetchall()
     return [(row["user_id"], row["limit_count"], row["used"]) for row in rows]
+
+
+# ---------- История найденных имён ----------
+
+def remember(name: str, user_id: int) -> None:
+    """Запомнить выданное имя, чтобы не предлагать его снова."""
+    with _connect() as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO found (name, user_id) VALUES (?, ?)",
+            (name, int(user_id)),
+        )
+
+
+def found_names() -> set[str]:
+    """Все имена, которые бот уже выдавал."""
+    with _connect() as connection:
+        rows = connection.execute("SELECT name FROM found").fetchall()
+    return {row["name"] for row in rows}
+
+
+def forget_found() -> int:
+    """Забыть всю историю выданных имён (можно предлагать снова)."""
+    with _connect() as connection:
+        cursor = connection.execute("DELETE FROM found")
+        return cursor.rowcount
 
 
 # ---------- Админы ----------

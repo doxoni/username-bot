@@ -254,6 +254,9 @@ async def _search(
     context.user_data["stop"] = False
     context.user_data["seen"] = set()
 
+    # Имена, которые бот уже кому-то выдавал: повторно не предлагаем.
+    already_found = quota.found_names()
+
     pool = _pool(context)
     tme_until = 0.0
     warned_tme = False
@@ -322,6 +325,9 @@ async def _search(
                     if quota.remaining(user_id) <= 0:
                         quota_left = False
                         break
+                    # Раньше уже выдавали это имя — не предлагаем снова.
+                    if name in already_found:
+                        continue
                     # Занятые на Fragment в чат не попадают: там только
                     # зарегистрированные имена, даже если Bot API ошибся.
                     try:
@@ -337,6 +343,8 @@ async def _search(
                     if not await _send(context, message.chat_id, text):
                         continue
                     quota.take(user_id)
+                    quota.remember(name, user_id)
+                    already_found.add(name)
                     found += 1
                     found_names.append(name)
 

@@ -125,6 +125,31 @@ def test_list_all(db):
     assert rows == [(1, 5, 2), (2, 7, 0)]
 
 
+# ---------- История выданных имён ----------
+
+def test_remembered_name_is_not_offered_twice(db):
+    quota.remember("baka", 1)
+    quota.remember("tori", 1)
+    assert quota.found_names() == {"baka", "tori"}
+
+    # Повторное добавление не создаёт дубль.
+    quota.remember("baka", 2)
+    assert quota.found_names() == {"baka", "tori"}
+
+
+def test_forget_found_clears_history(db):
+    quota.remember("baka", 1)
+    quota.remember("tori", 1)
+    assert quota.forget_found() == 2
+    assert quota.found_names() == set()
+
+
+def test_found_history_is_shared_between_users(db):
+    """Имя, выданное одному, другому уже не предлагаем."""
+    quota.remember("baka", 1)
+    assert "baka" in quota.found_names()
+
+
 # ---------- Админы ----------
 
 def test_admin_file(db):
