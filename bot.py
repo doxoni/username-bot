@@ -4,8 +4,21 @@
 Запуск: python bot.py
 Токен: переменная окружения TELEGRAM_TOKEN или файл token.txt в корне проекта.
 
-Бот ищет имя до тех пор, пока не найдёт свободное, и присылает его в чат.
-Поиск можно остановить кнопкой «Стоп».
+Как работает:
+  1. Пользователь нажимает «5 символов» или «6 символов»;
+  2. пишет, сколько свободных имён найти (в пределах своей квоты);
+  3. бот проверяет имена и присылает найденные по мере поступления.
+
+Проверка идёт через аккаунты из папки sessions/ (Telethon,
+account.checkUsername): так в результат не попадают «призраки» — имена, которые
+Telegram зарезервировал после удаления аккаунта. Аккаунтов может быть сколько
+угодно: пока один придержан, проверяет следующий.
+
+Если аккаунтов нет или все придержаны — бот проверяет через страницу t.me:
+быстрее, но часть имён может оказаться призраками.
+
+Квота: админ выдаёт её командой /ad <user_id> <количество>. Без квоты поиск
+не запускается.
 """
 
 import asyncio
@@ -29,12 +42,13 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from app.checker import FREE, UsernameChecker
+from app.checker import UsernameChecker
 from app.config import (
     BATCH_SIZE,
     BOT_CONNECT_TIMEOUT,
     BOT_READ_TIMEOUT,
     BOT_WRITE_TIMEOUT,
+    MAX_CHECKS,
     PROGRESS_EVERY,
     SEND_RETRIES,
     SEND_RETRY_DELAY,
@@ -47,12 +61,9 @@ from app.fragment import (
     summary as fragment_summary,
 )
 from app.generator import generate
-from app.mtproto_check import (
-    SESSION_PATH,
-    FloodLimited,
-    check_many as mtproto_check_many,
-    make_client,
-)
+from app.mtproto_check import FloodLimited
+from app.pool import AccountPool
+from app import quota
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -79,15 +90,26 @@ KEYBOARD_IDLE = ReplyKeyboardMarkup(
 STOP_MARKUP = InlineKeyboardMarkup([[InlineKeyboardButton("Стоп", callback_data="stop")]])
 
 WELCOME = (
-    "Ищу свободные юзернеймы.\n"
-    "Нажми кнопку с нужной длиной — бот будет проверять имена, пока не найдёт "
-    "свободное, и пришлёт его сюда.\n"
+    "Ищу свободные юзернеймы.\n\n"
+    "1. Нажми «5 символов» или «6 символов».\n"
+    "2. Напиши, сколько свободных имён найти.\n"
+    "3. Бот проверит имена через Telegram и пришлёт найденные.\n\n"
     "Остановить поиск — кнопка «Стоп» внизу или слово «стоп».\n\n"
+    "Сначала админ должен выдать квоту: /ad <твой id> <сколько>.\n"
     "Свободное имя не может быть выставлено на продажу в Fragment: "
     "туда попадают только уже занятые имена."
 )
 
-PROGRESS_TEXT = "Проверено {checked} — занято {taken}, свободных {found}. Ищу дальше…"
+PROGRESS_TEXT = (
+    "Проверено {checked} — занято {taken}, свободных {found} из {target}.\n"
+    "Проверка: {mode}"
+)
+
+NO_QUOTA_TEXT = (
+    "Квота не выдана — поиск не начнётся.\n"
+    "Попроси админа: /ad {user_id} <сколько>\n"
+    "Твой id: {user_id}"
+)
 
 
 def _fmt_price(value: float | None) -> str:
@@ -128,61 +150,29 @@ def _describe(name: str, info: dict | None) -> str:
     return "\n".join(lines)
 
 
-# ---------- Общий клиент MTProto ----------
-# Один файл сессии — два клиента конфликтуют («database is locked»),
-# поэтому клиент создаётся один раз и переиспользуется всеми поисками.
-_mtproto_client = None
-_mtproto_lock = asyncio.Lock()
+# ---------- Проверка ----------
+def _pool(context: ContextTypes.DEFAULT_TYPE) -> AccountPool | None:
+    """Пул аккаунтов из состояния приложения (None — проверяем через t.me)."""
+    pool = context.bot_data.get("pool")
+    return pool if isinstance(pool, AccountPool) else None
 
 
-def _mtproto_ready() -> bool:
-    """Настроен ли вход в MTProto (ключи есть и сессия сохранена)."""
-    if not SESSION_PATH.with_suffix(".session").exists():
-        return False
-    try:
-        from app.mtproto_check import _load_keys
-
-        _load_keys()
-        return True
-    except Exception:
-        return False
-
-
-def _mtproto_blocked_for(context: ContextTypes.DEFAULT_TYPE) -> float:
-    """Сколько секунд ещё нельзя проверять через MTProto (0 — можно)."""
-    until = context.user_data.get("mtp_blocked_until", 0.0)
-    return max(0.0, until - time.monotonic())
-
-
-async def _get_mtproto(context: ContextTypes.DEFAULT_TYPE):
-    """Вернуть общий запущенный клиент MTProto или None.
-
-    None — если вход не настроен или Telegram придержал метод.
-    """
-    global _mtproto_client
-    if not _mtproto_ready() or _mtproto_blocked_for(context) > 0:
-        return None
-    if _mtproto_client is not None and _mtproto_client.is_connected():
-        return _mtproto_client
-    async with _mtproto_lock:
-        if _mtproto_client is None or not _mtproto_client.is_connected():
-            # Создаём в основном цикле: Telethon при создании берёт
-            # текущий event loop, а в отдельном потоке его нет.
-            client = make_client()
-            await client.start()
-            _mtproto_client = client
-    return _mtproto_client
-
-
-async def _check_batch(usernames: list[str], mtproto_client) -> list[str]:
-    """Проверить пачку: MTProto, если настроен, иначе t.me.
-
-    :return: список свободных имён (без @).
-    """
-    if mtproto_client is not None:
-        return await mtproto_check_many(mtproto_client, usernames)
+async def _check_via_t_me(usernames: list[str]) -> list[str]:
+    """Проверить пачку через страницу t.me (запасной путь)."""
     checker = UsernameChecker()
     return [name for name, _ in await asyncio.to_thread(checker.check_many, usernames)]
+
+
+async def _check_batch(
+    usernames: list[str], pool: AccountPool | None, tme_until: float
+) -> list[str]:
+    """Проверить пачку: аккаунтами, если они на связи, иначе через t.me.
+
+    :param tme_until: до этого момента (time.monotonic) аккаунты не трогаем.
+    """
+    if pool is not None and pool.is_alive() and time.monotonic() >= tme_until:
+        return await pool.check_many(usernames)
+    return await _check_via_t_me(usernames)
 
 
 # ---------- Отправка сообщений ----------
@@ -208,8 +198,33 @@ async def _send(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, **k
     return False
 
 
-async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: int) -> None:
-    """Крутить поиск, пока пользователь не нажмёт «Стоп».
+async def _ask_count(update: Update, context: ContextTypes.DEFAULT_TYPE, length: int) -> None:
+    """Спросить, сколько свободных имён найти."""
+    message = update.message
+    if message is None:
+        return
+
+    user_id = update.effective_user.id if update.effective_user else message.chat_id
+    limit = quota.remaining(user_id)
+    if limit <= 0:
+        await _send(context, message.chat_id, NO_QUOTA_TEXT.format(user_id=user_id))
+        return
+
+    context.user_data["ask_length"] = length
+    await message.reply_text(
+        f"Длина {length} символов. Сколько свободных имён найти?\n"
+        f"По квоте доступно: {limit}.\n"
+        "Напиши число."
+    )
+
+
+async def _search(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    length: int,
+    count: int,
+) -> None:
+    """Крутить поиск, пока не наберём count свободных имён или не нажмут «Стоп».
 
     Найденные свободные имена сразу присылаем в чат, поиск не прерываем.
     """
@@ -220,20 +235,28 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
         await _send(context, message.chat_id, "Поиск уже идёт. Останови кнопкой «Стоп».")
         return
 
+    user_id = update.effective_user.id if update.effective_user else message.chat_id
+    limit = quota.remaining(user_id)
+    if limit <= 0:
+        await _send(context, message.chat_id, NO_QUOTA_TEXT.format(user_id=user_id))
+        return
+    if count > limit:
+        await _send(
+            context,
+            message.chat_id,
+            f"Запросил {count}, по квоте доступно {limit}. Ищу {limit}.",
+        )
+        count = limit
+    if count <= 0:
+        return
+
     context.user_data["busy"] = True
     context.user_data["stop"] = False
     context.user_data["seen"] = set()
 
-    mtproto_client = await _get_mtproto(context)
-    precise = mtproto_client is not None
-    blocked_for = _mtproto_blocked_for(context)
-    if blocked_for > 0:
-        await _send(
-            context,
-            message.chat_id,
-            "⚠ MTProto придержан, проверяю через t.me "
-            f"(ещё {blocked_for / 3600:.1f} ч). Часть имён может быть призраками.",
-        )
+    pool = _pool(context)
+    tme_until = 0.0
+    warned_tme = False
 
     # Сообщение с прогрессом. Если Telegram не ответил сразу — пробуем
     # ещё раз, иначе поиск оборвётся, не успев начаться.
@@ -262,35 +285,43 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     found = 0
     found_names: list[str] = []
     last_progress = time.monotonic()
+    quota_left = True
 
     try:
-        while not context.user_data.get("stop"):
+        while not context.user_data.get("stop") and found < count and checked < MAX_CHECKS:
             names = generate(length, BATCH_SIZE)
             try:
-                free = await _check_batch(names, mtproto_client)
+                free = await _check_batch(names, pool, tme_until)
             except FloodLimited as exc:
-                # Придержка — не «занято». Запоминаем срок и дальше
-                # проверяем через t.me, пока Telegram не отпустит.
-                context.user_data["mtp_blocked_until"] = (
-                    time.monotonic() + exc.seconds + 60
-                )
-                mtproto_client = None
-                precise = False
-                logger.warning("MTProto придержан на %d с", exc.seconds)
+                # Все аккаунты придержаны — дальше проверяем через t.me.
+                tme_until = time.monotonic() + exc.seconds + 60
+                logger.warning("Все аккаунты придержаны на %d с", exc.seconds)
+                if not warned_tme:
+                    warned_tme = True
+                    await _send(
+                        context,
+                        message.chat_id,
+                        "⚠ Все аккаунты придержаны Telegram. Дальше проверяю через "
+                        "t.me — часть имён может оказаться призраками.",
+                    )
+                free = await _check_via_t_me(names)
+            except Exception:
+                logger.exception("Не проверил пачку через аккаунты")
                 await _send(
-                    context,
-                    message.chat_id,
-                    "⚠ Telegram придержал точные проверки "
-                    f"на {exc.seconds / 3600:.1f} ч. Дальше проверяю через t.me — "
-                    "часть имён может оказаться призраками.",
+                    context, message.chat_id, "Что-то пошло не так, поиск остановлен. Попробуй ещё раз."
                 )
-                free = await _check_batch(names, None)
+                return
             checked += len(names)
 
             fresh = [name for name in free if name not in context.user_data["seen"]]
             if fresh:
                 context.user_data["seen"].update(fresh)
                 for name in fresh:
+                    if found >= count or not quota_left:
+                        break
+                    if quota.remaining(user_id) <= 0:
+                        quota_left = False
+                        break
                     # Занятые на Fragment в чат не попадают: там только
                     # зарегистрированные имена, даже если Bot API ошибся.
                     try:
@@ -302,23 +333,25 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
                         logger.exception("Не собрал данные по @%s", name)
                         info = None
                         text = _describe(name, None)
+                    # Имя уходит пользователю — списываем из квоты.
+                    if not await _send(context, message.chat_id, text):
+                        continue
+                    quota.take(user_id)
                     found += 1
                     found_names.append(name)
-                    await _send(context, message.chat_id, text)
 
             if time.monotonic() - last_progress >= PROGRESS_EVERY:
                 last_progress = time.monotonic()
-                blocked = _mtproto_blocked_for(context)
-                if precise:
-                    mode = "MTProto"
-                elif blocked > 0:
-                    mode = f"t.me (MTProto придержан ещё {blocked / 3600:.1f} ч)"
-                else:
-                    mode = "t.me (возможны призраки)"
+                mode = _mode_text(pool, tme_until)
                 try:
                     if status_message is not None:
                         await status_message.edit_text(
-                            PROGRESS_TEXT.format(checked=checked, taken=checked - found, found=found)
+                            PROGRESS_TEXT.format(
+                                checked=checked,
+                                taken=checked - found,
+                                found=found,
+                                target=count,
+                            )
                             + f"\nПроверка: {mode}"
                         )
                 except Exception:
@@ -330,10 +363,11 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
     finally:
         context.user_data["busy"] = False
         context.user_data["stop"] = False
+        context.user_data.pop("ask_length", None)
         try:
             if status_message is not None:
                 await status_message.edit_text(
-                    f"⏹ Поиск остановлен. Проверено {checked}, свободных {found}."
+                    f"⏹ Поиск остановлен. Проверено {checked}, свободных {found} из {count}."
                 )
         except Exception:
             pass
@@ -341,8 +375,23 @@ async def _search(update: Update, context: ContextTypes.DEFAULT_TYPE, length: in
             text = "Найденные:\n" + "\n".join(f"@{name}" for name in found_names)
         else:
             text = "Ничего не нашёл."
-        text += "\n\nВыбери длину для нового поиска."
+        if not quota_left:
+            text += "\n\nКвота кончилась. Попроси админа: /ad " + str(user_id) + " <сколько>"
+        else:
+            text += "\n\nВыбери длину для нового поиска."
         await _send(context, message.chat_id, text, reply_markup=KEYBOARD_IDLE)
+
+
+def _mode_text(pool: AccountPool | None, tme_until: float) -> str:
+    """Как сейчас идёт проверка: аккаунты или t.me."""
+    if pool is not None and pool.is_alive() and time.monotonic() >= tme_until:
+        return f"аккаунты ({pool.alive_count})"
+    wait = max(0, tme_until - time.monotonic())
+    if wait > 0:
+        return f"t.me (аккаунты придержаны ещё {wait / 3600:.1f} ч)"
+    if pool is not None and pool.alive_count == 0:
+        return "t.me (аккаунтов нет)"
+    return "t.me"
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -353,16 +402,30 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Реакция на кнопки «5 символов» / «6 символов» и слово «стоп»."""
-    text = (update.message.text or "").strip().lower() if update.message else ""
+    """Реакция на кнопки длины, ввод числа и слово «стоп»."""
+    if update.message is None:
+        return
+    text = (update.message.text or "").strip().lower()
     if text in ("стоп", "stop", "останови", "хватит"):
         context.user_data["stop"] = True
         await update.message.reply_text("⏹ Останавливаю…")
         return
+
+    ask_length = context.user_data.get("ask_length")
+    if ask_length is not None:
+        if not text.isdigit():
+            await update.message.reply_text(
+                "Напиши число — сколько свободных имён найти.", reply_markup=KEYBOARD
+            )
+            return
+        context.user_data.pop("ask_length", None)
+        await _search(update, context, ask_length, int(text))
+        return
+
     if text in ("5 символов", "5", "5 symbols"):
-        await _search(update, context, 5)
+        await _ask_count(update, context, 5)
     elif text in ("6 символов", "6", "6 symbols"):
-        await _search(update, context, 6)
+        await _ask_count(update, context, 6)
     else:
         await update.message.reply_text(
             "Нажми кнопку «5 символов» или «6 символов».", reply_markup=KEYBOARD
@@ -390,9 +453,99 @@ async def check_one(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(f"@{username}: {status}")
 
 
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/status — сколько аккаунтов на связи (без личных данных)."""
+    if update.message is None:
+        return
+    pool = _pool(context)
+    if pool is None:
+        await update.message.reply_text("Проверка: t.me (аккаунтов нет).")
+        return
+    wait = pool.blocked_seconds()
+    line = f"Аккаунтов на связи: {pool.alive_count} из {len(pool.accounts)}."
+    if wait > 0 and pool.alive_count > 0:
+        line += f" Придержаны ещё {wait / 3600:.1f} ч."
+    await update.message.reply_text(line)
+
+
+async def admin_quota(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/ad <user_id> <сколько> — выдать квоту, /ad list — список."""
+    if update.message is None:
+        return
+    user_id = update.effective_user.id if update.effective_user else 0
+    if not quota.is_admin(user_id):
+        return
+
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "Использование:\n"
+            "/ad <user_id> <сколько> — выдать квоту\n"
+            "/ad add <user_id> <сколько> — увеличить\n"
+            "/ad list — список\n"
+            "/ad mine <user_id> — убрать админа\n"
+            "/ad set <user_id> — сделать админом"
+        )
+        return
+
+    if args[0] == "list":
+        rows = quota.list_all()
+        if not rows:
+            await update.message.reply_text("Квоты пока никому не выданы.")
+            return
+        lines = ["Квоты:"]
+        for row_user_id, limit, used in rows:
+            lines.append(f"• {row_user_id}: {used} из {limit} (осталось {max(0, limit - used)})")
+        await update.message.reply_text("\n".join(lines))
+        return
+
+    if args[0] in ("set", "mine"):
+        if len(args) < 2 or not args[1].isdigit():
+            await update.message.reply_text("Использование: /ad set <user_id>")
+            return
+        changed = quota.set_admin(int(args[1]), admin=args[0] == "set")
+        await update.message.reply_text(
+            f"Готово: {args[1]} — админ." if args[0] == "set" else f"Готово: {args[1]} — не админ."
+            if changed else "Список админов не изменился."
+        )
+        return
+
+    if len(args) != 2 or not args[0].lstrip("-").isdigit() or not args[1].isdigit():
+        await update.message.reply_text(
+            "Использование: /ad <user_id> <сколько>\n/ad list — список"
+        )
+        return
+
+    target = int(args[0])
+    count = int(args[1])
+    if count <= 0:
+        await update.message.reply_text("Количество должно быть больше нуля.")
+        return
+    quota.set_limit(target, count)
+    await update.message.reply_text(f"Квота {target}: {count} имён.")
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Логируем ошибки, чтобы бот не падал."""
     logger.error("Ошибка при обработке обновления: %s", context.error)
+
+
+async def _post_init(application: Application) -> None:
+    """Поднять пул аккаунтов при старте бота."""
+    quota.init_db()
+    pool = AccountPool()
+    try:
+        await pool.start()
+    except Exception:
+        logger.exception("Не удалось поднять аккаунты — проверяю через t.me")
+    application.bot_data["pool"] = pool
+
+
+async def _post_shutdown(application: Application) -> None:
+    """Отключить аккаунты, когда бот завершается."""
+    pool = application.bot_data.get("pool")
+    if isinstance(pool, AccountPool):
+        await pool.stop()
 
 
 def main() -> None:
@@ -415,10 +568,14 @@ def main() -> None:
             .token(load_token())
             .concurrent_updates(True)
             .request(request)
+            .post_init(_post_init)
+            .post_shutdown(_post_shutdown)
             .build()
         )
         application.add_handler(CommandHandler("start", start))
         application.add_handler(CommandHandler("check", check_one))
+        application.add_handler(CommandHandler("status", status))
+        application.add_handler(CommandHandler("ad", admin_quota))
         application.add_handler(CallbackQueryHandler(stop_search, pattern="^stop$"))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
         application.add_error_handler(on_error)
