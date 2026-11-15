@@ -198,6 +198,33 @@ async def _send(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, **k
     return False
 
 
+async def _notify_admins(
+    context: ContextTypes.DEFAULT_TYPE,
+    name: str,
+    info: dict | None,
+    requester_id: int,
+) -> None:
+    """Сообщить админам, что нашёлся свободный 5-символьный юзернейм.
+
+    Кому: всем из admins.txt, кроме того, кто ищет — ему имя уже ушло.
+    Если админ не начинал чат с ботом, Telegram не пустит: просто пропускаем.
+    """
+    lines = [f"🟢 Свободен 5-символьный: @{name}"]
+    if info and info.get("avg_sold") is not None:
+        lines.append(f"Средняя цена продаж: {_fmt_price(info['avg_sold'])} TON")
+    elif info and info.get("avg_current") is not None:
+        lines.append(f"Средняя цена сейчас: {_fmt_price(info['avg_current'])} TON")
+    text = "\n".join(lines)
+
+    for admin_id in quota.read_admin_ids():
+        if admin_id == requester_id:
+            continue
+        try:
+            await context.bot.send_message(chat_id=admin_id, text=text)
+        except Exception as exc:
+            logger.warning("Не уведомил админа %s: %s", admin_id, type(exc).__name__)
+
+
 async def _ask_count(update: Update, context: ContextTypes.DEFAULT_TYPE, length: int) -> None:
     """Спросить, сколько свободных имён найти."""
     message = update.message
@@ -347,6 +374,9 @@ async def _search(
                     already_found.add(name)
                     found += 1
                     found_names.append(name)
+                    # Короткое имя — сигнал админам: его ждут, разбирают быстро.
+                    if length == 5:
+                        await _notify_admins(context, name, info, user_id)
 
             if time.monotonic() - last_progress >= PROGRESS_EVERY:
                 last_progress = time.monotonic()
