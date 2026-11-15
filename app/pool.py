@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """Пул Telethon-аккаунтов для точной проверки юзернеймов.
 
-Аккаунты проверяют имена по очереди. Telegram считает лимит на аккаунт: когда
-один придержан (FloodWait), эстафету принимает следующий свободный. Пока
-хоть один аккаунт не придержан, поиск идёт через MTProto и «призраков» нет.
+Аккаунты проверяют имена **одновременно**: каждый берёт имена из общей очереди
+и проверяет свою порцию. Telegram считает лимит на аккаунт, поэтому N аккаунтов
+дают примерно N-кратную скорость. Когда один придержан (FloodWait), он
+возвращает имя в очередь и выбывает на свой срок — остальные продолжают.
 
 Если аккаунт мёртв (сессия отозвана, ключ не подошёл) — он выбывает до конца
-работы бота, остальные продолжают.
+работы бота. Если придержаны все, наверх уходит FloodLimited.
 
 Запуск: бот поднимает пул при старте (post_init), отдельно запускать не нужно.
 """
@@ -15,19 +16,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
-from collections import deque
 
-from app.mtproto_check import FloodLimited, check_many, make_client
+from app.config import MTPROTO_DELAY
+from app.mtproto_check import FloodLimited, is_free, make_client
 from app.sessions import Account, list_accounts
 
 logger = logging.getLogger("username-bot.pool")
 
 # Пауза сверх срока придержки: Telegram отпускает чуть позже, чем обещал.
 FLOOD_EXTRA_PAUSE = 60
-
-# Если срок придержки неизвестен — считаем, что час.
-FALLBACK_FLOOD_SECONDS = 3600
 
 
 async def _safe_disconnect(client) -> None:
@@ -39,7 +38,7 @@ async def _safe_disconnect(client) -> None:
 
 
 class AccountPool:
-    """Несколько Telethon-аккаунтов: проверка по очереди, резерв при придержке."""
+    """Несколько Telethon-аккаунтов: одновременная проверка, резерв при придержке."""
 
     def __init__(self, accounts: list[Account] | None = None) -> None:
         self.accounts = list(accounts) if accounts is not None else list_accounts()
@@ -137,65 +136,82 @@ class AccountPool:
         if client is not None:
             asyncio.ensure_future(_safe_disconnect(client))
 
-    async def check_many(self, usernames: list[str], on_result=None) -> list[str]:
-        """Проверить имена по очереди аккаунтами.
+    async def _worker(
+        self,
+        index: int,
+        client,
+        queue: asyncio.Queue,
+        free: list[str],
+        on_result,
+    ) -> None:
+        """Проверять имена из очереди, пока они не кончатся или не придержат."""
+        while True:
+            try:
+                username = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
 
-        Придержанный аккаунт выбывает на свой срок, имена, которые он не успел
-        проверить, достаются следующему. Если придержаны все — наверх уходит
-        FloodLimited с ближайшим сроком.
+            try:
+                ok = await is_free(client, username)
+            except Exception as exc:
+                if type(exc).__name__ == "FloodWaitError":
+                    # Придержка — не «занято»: вернуть имя и уступить очередь.
+                    queue.put_nowait(username)
+                    self._block(index, getattr(exc, "seconds", 60))
+                    logger.warning(
+                        "Аккаунт %s придержан на %d с — передаю имена остальным",
+                        self.accounts[index].title,
+                        getattr(exc, "seconds", 60),
+                    )
+                    return
+                logger.warning(
+                    "Аккаунт %s выбыл: %s", self.accounts[index].title, type(exc).__name__
+                )
+                # Имя не проверено — пусть его попробует другой аккаунт.
+                queue.put_nowait(username)
+                self._drop(index)
+                return
+
+            if on_result is not None:
+                on_result(username, ok)
+            if ok:
+                free.append(username)
+
+            if MTPROTO_DELAY:
+                await asyncio.sleep(MTPROTO_DELAY + random.uniform(0, MTPROTO_DELAY / 2))
+
+    async def check_many(self, usernames: list[str], on_result=None) -> list[str]:
+        """Проверить имена: все аккаунты разом, каждый берёт из общей очереди.
 
         :param on_result: функция(username, ok) — вызывается после каждой проверки.
         :return: список свободных имён (без @).
+        :raises FloodLimited: придержаны все аккаунты, имена остались в очереди.
         """
-        # Два поиска разом проверяли бы имена через один аккаунт и уложили
-        # его в придержку: очередь на весь пул.
+        # Два поиска разом проверяли бы одни и те же аккаунты и уложили их
+        # в придержку: очередь на весь пул.
         async with self._check_lock:
             return await self._check_many(usernames, on_result)
 
     async def _check_many(self, usernames: list[str], on_result=None) -> list[str]:
         """Проверка без блокировки (её держит check_many)."""
-        pending = deque(usernames)
+        queue: asyncio.Queue = asyncio.Queue()
+        for username in usernames:
+            queue.put_nowait(username)
+
         free: list[str] = []
+        now = time.monotonic()
+        workers = [
+            asyncio.create_task(self._worker(index, client, queue, free, on_result))
+            for index, client in self._clients.items()
+            if index not in self._dead and self._blocked.get(index, 0.0) <= now
+        ]
 
-        while pending:
-            index = self._pick()
-            if index is None:
-                raise FloodLimited(max(self.blocked_seconds(), 1))
+        if not workers:
+            raise FloodLimited(max(self.blocked_seconds(), 1))
 
-            batch = list(pending)
-            checked = 0
-            # Что аккаунт успел найти до придержки: терять нельзя.
-            found_here: list[str] = []
+        await asyncio.gather(*workers)
 
-            def note(username: str, ok: bool) -> None:
-                nonlocal checked
-                checked += 1
-                if ok:
-                    found_here.append(username)
-                if on_result is not None:
-                    on_result(username, ok)
-
-            try:
-                await check_many(self._clients[index], batch, on_result=note)
-            except FloodLimited as exc:
-                self._block(index, exc.seconds)
-                logger.warning(
-                    "Аккаунт %s придержан на %d с — передаю имена следующему",
-                    self.accounts[index].title,
-                    exc.seconds,
-                )
-                free.extend(found_here)
-                for _ in range(checked):
-                    pending.popleft()
-                continue
-            except Exception as exc:
-                logger.warning(
-                    "Аккаунт %s выбыл: %s", self.accounts[index].title, type(exc).__name__
-                )
-                self._drop(index)
-                continue
-
-            free.extend(found_here)
-            pending.clear()
-
+        if not queue.empty():
+            # Все аккаунты придержаны — пусть вызывающий проверит пачку иначе.
+            raise FloodLimited(max(self.blocked_seconds(), 1))
         return free
