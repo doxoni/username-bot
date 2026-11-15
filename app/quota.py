@@ -121,6 +121,22 @@ def take(user_id: int, amount: int = 1) -> int:
         return cursor.rowcount
 
 
+def reset_used(user_id: int | None = None) -> int:
+    """Обнулить счётчик израсходованных имён.
+
+    :param user_id: чей счётчик сбросить; None — у всех.
+    :return: сколько строк изменилось.
+    """
+    with _connect() as connection:
+        if user_id is None:
+            cursor = connection.execute("UPDATE quota SET used = 0 WHERE used <> 0")
+        else:
+            cursor = connection.execute(
+                "UPDATE quota SET used = 0 WHERE user_id = ? AND used <> 0", (user_id,)
+            )
+        return cursor.rowcount
+
+
 def list_all() -> list[tuple[int, int, int]]:
     """Список (user_id, лимит, израсходовано) по всем квотам."""
     with _connect() as connection:

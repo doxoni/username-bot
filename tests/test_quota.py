@@ -93,6 +93,28 @@ def test_take_is_safe_when_several_searches_run(db):
     assert quota.get(1) == (100, 100)
 
 
+def test_reset_used_frees_quota(db):
+    """Сброс счётчика возвращает всю квоту, лимит не трогает."""
+    quota.set_limit(1, 10)
+    quota.take(1, 8)
+    assert quota.remaining(1) == 2
+
+    assert quota.reset_used(1) == 1
+    assert quota.get(1) == (10, 0)
+    assert quota.remaining(1) == 10
+
+
+def test_reset_used_for_everyone(db):
+    quota.set_limit(1, 5)
+    quota.set_limit(2, 5)
+    quota.take(1, 2)
+    quota.take(2, 1)
+
+    assert quota.reset_used() == 2
+    assert quota.remaining(1) == 5
+    assert quota.remaining(2) == 5
+
+
 def test_list_all(db):
     quota.set_limit(1, 5)
     quota.take(1, 2)
