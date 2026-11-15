@@ -395,10 +395,11 @@ def _mode_text(pool: AccountPool | None, tme_until: float) -> str:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Приветствие и клавиатура."""
+    """Приветствие и клавиатура. Заодно показывает id — его нужно назвать админу."""
     if update.message is None:
         return
-    await update.message.reply_text(WELCOME, reply_markup=KEYBOARD)
+    user_id = update.effective_user.id if update.effective_user else 0
+    await update.message.reply_text(WELCOME + f"\nТвой id: {user_id}", reply_markup=KEYBOARD)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
