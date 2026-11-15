@@ -6,6 +6,13 @@ token.txt
 mtproto_keys.txt
 mtproto_session.session
 mtproto_session.session-journal
+# Сессии аккаунтов: сами файлы и ключи рядом с ними
+sessions/
+*.session
+*.session-journal
+# Счётчики квот и список админов
+quota.db
+admins.txt
 
 # Python
 __pycache__/

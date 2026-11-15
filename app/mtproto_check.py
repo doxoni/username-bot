@@ -67,9 +67,19 @@ def _load_keys() -> tuple[int, str]:
     return api_id_int, api_hash
 
 
-def make_client():
-    """Создать клиент Telethon с сохранённой сессией."""
+def make_client(account=None):
+    """Создать клиент Telethon с сохранённой сессией.
+
+    :param account: аккаунт из app.sessions (файл сессии + ключи).
+        Без него берётся старая сессия mtproto_session.session и ключи
+        из окружения или mtproto_keys.txt.
+    """
     from telethon import TelegramClient
+
+    if account is not None:
+        return TelegramClient(
+            str(account.session_path), account.api_id, account.api_hash
+        )
 
     api_id, api_hash = _load_keys()
     return TelegramClient(str(SESSION_PATH), api_id, api_hash)

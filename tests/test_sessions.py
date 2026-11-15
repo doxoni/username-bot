@@ -1,0 +1,90 @@
+# -*- coding: utf-8 -*-
+"""Поиск аккаунтов в папке sessions/.
+
+Запуск: python -m pytest tests/ -q
+"""
+
+import json
+
+from app import sessions
+from app.sessions import Account, list_accounts
+
+
+def _write_session(directory, name: str) -> None:
+    """Сделать вид, что рядом лежит сессия Telethon."""
+    (directory / name).write_bytes(b"SQLite format 3\x00")
+
+
+def _write_json(directory, name: str, payload: dict) -> None:
+    (directory / name).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_session_with_json_pair(tmp_path):
+    """Аккаунт подхватывает ключи из json с другим именем."""
+    _write_session(tmp_path, "272596087_telethon.session")
+    _write_json(tmp_path, "272596087.json", {"app_id": 2040, "app_hash": "abc" * 10})
+
+    accounts = list_accounts(tmp_path)
+
+    assert len(accounts) == 1
+    assert accounts[0].api_id == 2040
+    assert accounts[0].api_hash == "abc" * 10
+    assert accounts[0].session_path == tmp_path / "272596087_telethon"
+    assert accounts[0].title == "272596087"
+
+
+def test_several_sessions_are_listed(tmp_path):
+    """Несколько сессий — несколько аккаунтов, по порядку имени."""
+    for index in (1, 2, 3):
+        stem = f"27259608{index}"
+        _write_session(tmp_path, f"{stem}_telethon.session")
+        _write_json(tmp_path, f"{stem}.json", {"app_id": 2040, "app_hash": str(index)})
+
+    accounts = list_accounts(tmp_path)
+
+    assert [account.title for account in accounts] == [
+        "272596081",
+        "272596082",
+        "272596083",
+    ]
+
+
+def test_json_without_pair_falls_back_to_common_keys(tmp_path, monkeypatch):
+    """Если json рядом нет — берём ключи из окружения или mtproto_keys.txt."""
+    _write_session(tmp_path, "272596087_telethon.session")
+    monkeypatch.setattr(sessions, "_load_keys", lambda: (777, "common-hash"))
+
+    accounts = list_accounts(tmp_path)
+
+    assert len(accounts) == 1
+    assert (accounts[0].api_id, accounts[0].api_hash) == (777, "common-hash")
+
+
+def test_no_sessions_gives_empty_list(tmp_path, monkeypatch):
+    """Пустая папка и нет старой сессии — аккаунтов нет."""
+    monkeypatch.setattr(sessions, "LEGACY_SESSION", tmp_path / "нет-сессии")
+    assert list_accounts(tmp_path) == []
+
+
+def test_empty_folder_uses_legacy_session(tmp_path, monkeypatch):
+    """Пустая папка sessions/ — работаем по старой сессии в корне."""
+    legacy = tmp_path / "mtproto_session.session"
+    _write_session(tmp_path, "mtproto_session.session")
+    monkeypatch.setattr(sessions, "LEGACY_SESSION", legacy)
+    monkeypatch.setattr(sessions, "_load_keys", lambda: (1, "legacy-hash"))
+
+    accounts = list_accounts(tmp_path)
+
+    assert len(accounts) == 1
+    assert accounts[0].session_path == legacy.with_suffix("")
+    assert accounts[0].title == "mtproto_session"
+
+
+def test_account_keeps_title_without_secret():
+    """В аккаунте нет телефона и токенов — только путь и ключи приложения."""
+    from pathlib import Path
+
+    account = Account(Path("sessions/272596087_telethon"), 2040, "hash", "272596087")
+
+    assert account.title == "272596087"
+    assert account.session_path.name == "272596087_telethon"
