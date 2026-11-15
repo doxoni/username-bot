@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """Пул Telethon-аккаунтов для точной проверки юзернеймов.
 
-Аккаунты проверяют имена **одновременно**: каждый берёт имена из общей очереди
-и проверяет свою порцию. Telegram считает лимит на аккаунт, поэтому N аккаунтов
-дают примерно N-кратную скорость. Когда один придержан (FloodWait), он
-возвращает имя в очередь и выбывает на свой срок — остальные продолжают.
+Имена проверяются **по одному**: Telegram лимитирует account.checkUsername на
+аккаунт, и пачка запросов без паузы кончается придержкой. Аккаунты идут по
+кругу, у каждого своя пауза MTPROTO_DELAY между запросами. Когда один всё же
+придержан (FloodWait), имя уходит следующему, а сам он выбывает на свой срок.
 
 Если аккаунт мёртв (сессия отозвана, ключ не подошёл) — он выбывает до конца
 работы бота. Если придержаны все, наверх уходит FloodLimited.
@@ -50,6 +50,10 @@ class AccountPool:
         self._dead: set[int] = set()
         self._lock = asyncio.Lock()
         self._check_lock = asyncio.Lock()
+        # Индекс аккаунта -> когда его можно спросить снова.
+        self._next_at: dict[int, float] = {}
+        # С какого аккаунта начинаем следующий круг проверок.
+        self._rr = 0
         self._started = False
 
     # ---------- Состояние ----------
@@ -191,6 +195,61 @@ class AccountPool:
         # в придержку: очередь на весь пул.
         async with self._check_lock:
             return await self._check_many(usernames, on_result)
+
+    async def check_one(self, username: str, on_result=None) -> bool:
+        """Проверить одно имя: по одному аккаунту за раз, а не пачкой.
+
+        Аккаунты идут по кругу, у каждого своя пауза MTPROTO_DELAY между
+        запросами. Если проверяющий придержан или мёртв — имя уходит следующему.
+
+        :param on_result: функция(username, ok) — вызывается после проверки.
+        :return: True, если имя свободно.
+        :raises FloodLimited: проверять некому (все придержаны или мертвы).
+        """
+        async with self._check_lock:
+            return await self._check_one(username, on_result)
+
+    async def _check_one(self, username: str, on_result=None) -> bool:
+        """Проверка одного имени без блокировки (её держит check_one)."""
+        order = sorted(self._clients)
+        start = self._rr
+        for step in range(len(order)):
+            index = order[(start + step) % len(order)]
+            if index in self._dead:
+                continue
+            if self._blocked.get(index, 0.0) > time.monotonic():
+                continue
+            client = self._clients[index]
+
+            # Пауза на этом аккаунте: Telegram считает лимит по аккаунту.
+            wait = self._next_at.get(index, 0.0) - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+
+            try:
+                ok = await is_free(client, username)
+            except Exception as exc:
+                if type(exc).__name__ == "FloodWaitError":
+                    self._block(index, getattr(exc, "seconds", 60))
+                    logger.warning(
+                        "Аккаунт %s придержан на %d с — имя проверяет следующий",
+                        self.accounts[index].title,
+                        getattr(exc, "seconds", 60),
+                    )
+                    continue
+                logger.warning(
+                    "Аккаунт %s выбыл: %s", self.accounts[index].title, type(exc).__name__
+                )
+                self._drop(index)
+                continue
+
+            self._next_at[index] = time.monotonic() + MTPROTO_DELAY
+            self._rr = (start + step + 1) % len(order)
+            if on_result is not None:
+                on_result(username, ok)
+            return ok
+
+        raise FloodLimited(max(self.blocked_seconds(), 1))
 
     async def _check_many(self, usernames: list[str], on_result=None) -> list[str]:
         """Проверка без блокировки (её держит check_many)."""

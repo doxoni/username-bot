@@ -29,12 +29,18 @@ def _make_name(length: int, rng: random.Random) -> str:
     return "".join(chars)
 
 
-def generate(length: int, count: int, rng: random.Random | None = None) -> list[str]:
+def generate(
+    length: int,
+    count: int,
+    rng: random.Random | None = None,
+    exclude: set[str] | None = None,
+) -> list[str]:
     """Вернуть count уникальных читабельных имён длины length.
 
     :param length: длина имени (5 или 6).
     :param count: сколько имён нужно.
     :param rng: генератор случайностей (для тестов можно передать свой).
+    :param exclude: имена, которые уже проверяли — их не предлагаем.
     """
     if length < MIN_LENGTH:
         raise ValueError(f"Юзернейм в Telegram не короче {MIN_LENGTH} символов")
@@ -44,14 +50,18 @@ def generate(length: int, count: int, rng: random.Random | None = None) -> list[
         raise ValueError("Количество имён должно быть больше нуля")
 
     rng = rng or random.Random()
+    exclude = exclude or set()
     names: list[str] = []
     seen: set[str] = set()
-    # Страховка от зацикливания, если вариантов мало.
-    limit = count * 50
+    # Страховка от зацикливания, если вариантов мало. С учётом уже
+    # проверенных имён: их не предлагаем, но перебираем.
+    limit = (count + len(exclude)) * 20 + count * 50
     attempts = 0
     while len(names) < count and attempts < limit:
         attempts += 1
         name = _make_name(length, rng)
+        if name in exclude:
+            continue
         if name not in seen:
             seen.add(name)
             names.append(name)

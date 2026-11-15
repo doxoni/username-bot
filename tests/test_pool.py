@@ -129,3 +129,77 @@ def test_blocked_account_is_skipped_then_recovers():
     pool._blocked[0] = time.monotonic() - 1
     assert pool.is_alive() is True
     assert pool._pick() == 0
+
+
+def test_check_one_uses_single_account_at_a_time(monkeypatch):
+    """check_one проверяет по одному имени и ждёт паузу на аккаунте."""
+    first, second = _Client("acc0"), _Client("acc1")
+    calls: list[str] = []
+
+    async def check(client, username):
+        calls.append(client.name)
+        return True
+
+    monkeypatch.setattr(pool_module, "is_free", check)
+    monkeypatch.setattr(pool_module, "MTPROTO_DELAY", 0)
+
+    pool = _pool([first, second])
+    assert asyncio.run(pool.check_one("aa")) is True
+    # Второе имя уходит второму аккаунту: пауза у первого ещё не вышла.
+    assert asyncio.run(pool.check_one("bb")) is True
+    assert calls == ["acc0", "acc1"]
+
+
+def test_check_one_hands_name_to_next_when_flooded(monkeypatch):
+    """Придержанный аккаунт уступает имя следующему, а не теряет его."""
+    first, second = _Client("acc0"), _Client("acc1")
+
+    async def check(client, username):
+        if client.name == "acc0":
+            raise FloodWaitError(None, 3600)
+        return True
+
+    monkeypatch.setattr(pool_module, "is_free", check)
+    monkeypatch.setattr(pool_module, "MTPROTO_DELAY", 0)
+
+    pool = _pool([first, second])
+    assert asyncio.run(pool.check_one("aa")) is True
+    assert pool.is_alive() is True
+    assert pool._rr == 0
+
+
+def test_check_one_raises_when_all_flooded(monkeypatch):
+    """Если проверять некому — наверх уходит FloodLimited."""
+    first = _Client("acc0")
+
+    async def check(client, username):
+        raise FloodWaitError(None, 3600)
+
+    monkeypatch.setattr(pool_module, "is_free", check)
+    monkeypatch.setattr(pool_module, "MTPROTO_DELAY", 0)
+
+    pool = _pool([first])
+    with pytest.raises(FloodLimited):
+        asyncio.run(pool.check_one("aa"))
+
+
+def test_check_one_waits_for_delay(monkeypatch):
+    """Между запросами к одному аккаунту держим паузу MTPROTO_DELAY."""
+    first = _Client("acc0")
+    sleeps: list[float] = []
+
+    async def check(client, username):
+        return True
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(pool_module, "is_free", check)
+    monkeypatch.setattr(pool_module, "MTPROTO_DELAY", 10)
+    monkeypatch.setattr(pool_module.asyncio, "sleep", fake_sleep)
+
+    pool = _pool([first])
+    asyncio.run(pool.check_one("aa"))
+    assert sleeps == []  # первый запрос — без ожидания
+    asyncio.run(pool.check_one("bb"))
+    assert sleeps and 9 < sleeps[0] <= 10

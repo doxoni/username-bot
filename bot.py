@@ -11,11 +11,10 @@
 
 Проверка идёт через аккаунты из папки sessions/ (Telethon,
 account.checkUsername): так в результат не попадают «призраки» — имена, которые
-Telegram зарезервировал после удаления аккаунта. Аккаунтов может быть сколько
-угодно: пока один придержан, проверяет следующий.
-
-Если аккаунтов нет или все придержаны — бот проверяет через страницу t.me:
-быстрее, но часть имён может оказаться призраками.
+Telegram зарезервировал после удаления аккаунта. Имена проверяются по одному,
+аккаунты идут по кругу — так Telegram не считает проверку спамом. Если аккаунтов
+нет или все придержаны — бот проверяет через страницу t.me: быстрее, но часть
+имён может оказаться призраками.
 
 Квота: админ выдаёт её командой /ad <user_id> <количество>. Без квоты поиск
 не запускается.
@@ -44,7 +43,6 @@ from telegram.request import HTTPXRequest
 
 from app.checker import UsernameChecker
 from app.config import (
-    BATCH_SIZE,
     BOT_CONNECT_TIMEOUT,
     BOT_READ_TIMEOUT,
     BOT_WRITE_TIMEOUT,
@@ -163,16 +161,51 @@ async def _check_via_t_me(usernames: list[str]) -> list[str]:
     return [name for name, _ in await asyncio.to_thread(checker.check_many, usernames)]
 
 
-async def _check_batch(
-    usernames: list[str], pool: AccountPool | None, tme_until: float
-) -> list[str]:
-    """Проверить пачку: аккаунтами, если они на связи, иначе через t.me.
+async def _check_one(name: str, pool: AccountPool | None, tme_until: float) -> bool:
+    """Проверить одно имя: аккаунтом, если он на связи, иначе через t.me.
 
     :param tme_until: до этого момента (time.monotonic) аккаунты не трогаем.
     """
     if pool is not None and pool.is_alive() and time.monotonic() >= tme_until:
-        return await pool.check_many(usernames)
-    return await _check_via_t_me(usernames)
+        return await pool.check_one(name)
+    return name in await _check_via_t_me([name])
+
+
+async def _offer_name(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    user_id: int,
+    name: str,
+    already_found: set[str],
+    notify_admins: bool,
+) -> bool:
+    """Отправить одно свободное имя: Filter, цена, отправка, списание квоты.
+
+    :return: True, если имя ушло пользователю.
+    """
+    if name in already_found:
+        return False
+    # Занятые на Fragment в чат не попадают: там только
+    # зарегистрированные имена, даже если Bot API ошибся.
+    try:
+        if await asyncio.to_thread(_on_fragment, name):
+            return False
+        info = await asyncio.to_thread(fragment_summary, name)
+        text = _describe(name, info)
+    except Exception:
+        logger.exception("Не собрал данные по @%s", name)
+        info = None
+        text = _describe(name, None)
+
+    if not await _send(context, chat_id, text):
+        return False
+
+    quota.take(user_id)
+    quota.remember(name, user_id)
+    already_found.add(name)
+    if notify_admins:
+        await _notify_admins(context, name, info, user_id)
+    return True
 
 
 # ---------- Отправка сообщений ----------
@@ -316,12 +349,21 @@ async def _search(
     found_names: list[str] = []
     last_progress = time.monotonic()
     quota_left = True
+    # Все имена, которые уже проверяли: генерируем только новые.
+    checked_names: set[str] = set()
 
     try:
         while not context.user_data.get("stop") and found < count and checked < MAX_CHECKS:
-            names = generate(length, BATCH_SIZE)
+            # Проверяем строго по одному имени: так Telegram не считает это
+            # спамом. Аккаунты идут по кругу, у каждого своя пауза.
+            names = generate(length, 1, exclude=checked_names)
+            if not names:
+                break
+            name = names[0]
+            checked_names.add(name)
+
             try:
-                free = await _check_batch(names, pool, tme_until)
+                free = await _check_one(name, pool, tme_until)
             except FloodLimited as exc:
                 # Все аккаунты придержаны — дальше проверяем через t.me.
                 tme_until = time.monotonic() + exc.seconds + 60
@@ -334,50 +376,28 @@ async def _search(
                         "⚠ Все аккаунты придержаны Telegram. Дальше проверяю через "
                         "t.me — часть имён может оказаться призраками.",
                     )
-                free = await _check_via_t_me(names)
+                free = name in await _check_via_t_me([name])
             except Exception:
-                logger.exception("Не проверил пачку через аккаунты")
+                logger.exception("Не проверил имя через аккаунты")
                 await _send(
                     context, message.chat_id, "Что-то пошло не так, поиск остановлен. Попробуй ещё раз."
                 )
                 return
-            checked += len(names)
+            checked += 1
 
-            fresh = [name for name in free if name not in context.user_data["seen"]]
-            if fresh:
-                context.user_data["seen"].update(fresh)
-                for name in fresh:
-                    if found >= count or not quota_left:
-                        break
-                    if quota.remaining(user_id) <= 0:
-                        quota_left = False
-                        break
-                    # Раньше уже выдавали это имя — не предлагаем снова.
-                    if name in already_found:
-                        continue
-                    # Занятые на Fragment в чат не попадают: там только
-                    # зарегистрированные имена, даже если Bot API ошибся.
-                    try:
-                        if await asyncio.to_thread(_on_fragment, name):
-                            continue
-                        info = await asyncio.to_thread(fragment_summary, name)
-                        text = _describe(name, info)
-                    except Exception:
-                        logger.exception("Не собрал данные по @%s", name)
-                        info = None
-                        text = _describe(name, None)
-                    # Имя уходит пользователю — списываем из квоты.
-                    if not await _send(context, message.chat_id, text):
-                        continue
-                    quota.take(user_id)
-                    quota.remember(name, user_id)
-                    already_found.add(name)
+            if free:
+                if await _offer_name(
+                    context,
+                    message.chat_id,
+                    user_id,
+                    name,
+                    already_found,
+                    notify_admins=(length == 5),
+                ):
                     found += 1
                     found_names.append(name)
-                    # Короткое имя — сигнал админам: его ждут, разбирают быстро.
-                    if length == 5:
-                        await _notify_admins(context, name, info, user_id)
-
+            if quota.remaining(user_id) <= 0:
+                quota_left = False
             if time.monotonic() - last_progress >= PROGRESS_EVERY:
                 last_progress = time.monotonic()
                 mode = _mode_text(pool, tme_until)
