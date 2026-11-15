@@ -6,8 +6,19 @@
 
 import json
 
+import pytest
+
 from app import sessions
 from app.sessions import Account, list_accounts
+
+
+@pytest.fixture(autouse=True)
+def _no_real_legacy(tmp_path, monkeypatch):
+    """Не подхватывать настоящую сессию проекта из корня.
+
+    Без этого тесты видят legacy-аккаунт, который лежит в рабочей папке.
+    """
+    monkeypatch.setattr(sessions, "LEGACY_SESSION", tmp_path / "нет-легаси")
 
 
 def _write_session(directory, name: str) -> None:
@@ -78,6 +89,47 @@ def test_empty_folder_uses_legacy_session(tmp_path, monkeypatch):
     assert len(accounts) == 1
     assert accounts[0].session_path == legacy.with_suffix("")
     assert accounts[0].title == "mtproto_session"
+
+
+def test_legacy_session_joins_folder_accounts(tmp_path, monkeypatch):
+    """Старая сессия из корня — ещё один аккаунт, даже если папка не пуста."""
+    root = tmp_path / "корень"
+    root.mkdir()
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+
+    _write_session(folder, "272596087_telethon.session")
+    _write_json(folder, "272596087.json", {"app_id": 2040, "app_hash": "abc"})
+
+    legacy = root / "mtproto_session.session"
+    _write_session(root, "mtproto_session.session")
+    monkeypatch.setattr(sessions, "LEGACY_SESSION", legacy)
+    monkeypatch.setattr(sessions, "_load_keys", lambda: (1, "legacy-hash"))
+
+    accounts = list_accounts(folder)
+
+    assert len(accounts) == 2
+    assert [account.title for account in accounts] == ["272596087", "mtproto_session"]
+
+
+def test_legacy_session_not_duplicated(tmp_path, monkeypatch):
+    """Если старую сессию уже перенесли в папку — второй раз не подключаем."""
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+    root = tmp_path / "корень"
+    root.mkdir()
+
+    _write_session(folder, "272596087_telethon.session")
+    _write_json(folder, "272596087.json", {"app_id": 2040, "app_hash": "abc"})
+    # Та же сессия лежит и в папке, и в корне — аккаунт должен быть один.
+    _write_session(folder, "mtproto_session.session")
+    _write_session(root, "mtproto_session.session")
+    monkeypatch.setattr(sessions, "LEGACY_SESSION", root / "mtproto_session.session")
+    monkeypatch.setattr(sessions, "_load_keys", lambda: (1, "legacy-hash"))
+
+    accounts = list_accounts(folder)
+
+    assert len(accounts) == 2
 
 
 def test_account_keeps_title_without_secret():

@@ -10,7 +10,8 @@
 придерживают и тем больше имён успевает проверить бот.
 
 Если папки sessions/ нет или в ней нет сессий, используется старая схема —
-сессия mtproto_session.session в корне проекта.
+сессия mtproto_session.session в корне проекта. Если папка есть, старая сессия
+всё равно подключается: это такой же аккаунт, просто он лежит не в папке.
 
 Запуск: ничего запускать не нужно, бот читает папку при старте.
 """
@@ -124,6 +125,9 @@ def _legacy_accounts() -> list[Account]:
 def list_accounts(session_dir: Path | None = None) -> list[Account]:
     """Вернуть все аккаунты, чьи сессии лежат в папке sessions/.
 
+    Старая сессия mtproto_session.session в корне проекта тоже
+    подключается, если её ещё не перенесли в sessions/.
+
     :param session_dir: папка с сессиями (по умолчанию — sessions/ в корне).
     """
     directory = session_dir or SESSION_DIR
@@ -137,4 +141,13 @@ def list_accounts(session_dir: Path | None = None) -> list[Account]:
             accounts.append(account)
 
     # Папка есть, но сессий в ней нет — работаем по-старому.
-    return accounts or _legacy_accounts()
+    if not accounts:
+        return _legacy_accounts()
+
+    # Старая сессия из корня — это ещё один аккаунт. Берём её, только если
+    # такого файла нет в папке: иначе один аккаунт подключился бы дважды.
+    in_dir = {path.stem for path in directory.glob("*.session")}
+    for account in _legacy_accounts():
+        if account.session_path.name not in in_dir:
+            accounts.append(account)
+    return accounts
