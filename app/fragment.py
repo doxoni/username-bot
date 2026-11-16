@@ -14,9 +14,15 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 SEARCH_URL = "https://fragment.com/?query={query}"
 USER_AGENT = "Mozilla/5.0"
+
+# Префиксы для обхода: пустой запрос (выдаёт «избранное») плюс все латинские
+# буквы. Одной буквы Fragment отдаёт немного, но вместе они покрывают все
+# 4-символьные лоты, которые сейчас выставлены.
+CHEAP_PREFIXES = [""] + [chr(code) for code in range(ord("a"), ord("z") + 1)]
 
 _ROW_RE = re.compile(r'<tr class="tm-row-selectable">(.*?)</tr>', re.S)
 _NAME_RE = re.compile(r'tm-value">([^<]+)<')
@@ -125,3 +131,39 @@ def summary(name: str, prefix_len: int = 4, limit: int = 20) -> dict:
         "avg_sold": average_price(records, SALE_PRICE),
         "avg_current": average_price(records, MIN_BID),
     }
+
+
+# ---------- Дешёвые 4-символьные лоты ----------
+def _collect_cheap(prefix: str) -> list[Record]:
+    """Записи с одной страницы поиска (пустой список при ошибке сети)."""
+    return fetch(prefix)
+
+
+def cheap_four_char(
+    max_price: float | None = None,
+    limit: int = 30,
+    timeout: float = 15.0,
+) -> list[Record]:
+    """Вернуть дешёвые 4-символьные юзернеймы с Fragment.
+
+    У поиска Fragment нет фильтра по длине имени, поэтому обходим страницы
+    по всем латинским буквам и пустому запросу, собираем имена ровно из
+    четырёх символов и оставляем самые дешёвые (по минимальной цене).
+
+    :param max_price: верхняя граница цены в TON (включительно); None — без границы.
+    :param limit: сколько записей вернуть максимум.
+    :return: список Record, отсортированный по цене по возрастанию.
+    """
+    best: dict[str, Record] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for records in pool.map(_collect_cheap, CHEAP_PREFIXES):
+            for record in records:
+                if len(record.name) != 4 or record.price is None:
+                    continue
+                if max_price is not None and record.price > max_price:
+                    continue
+                current = best.get(record.name)
+                if current is None or record.price < current.price:
+                    best[record.name] = record
+    items = sorted(best.values(), key=lambda r: (r.price, r.name))
+    return items[:limit]

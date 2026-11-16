@@ -46,6 +46,8 @@ from app.config import (
     BOT_CONNECT_TIMEOUT,
     BOT_READ_TIMEOUT,
     BOT_WRITE_TIMEOUT,
+    CHEAP_LIMIT,
+    CHEAP_MAX_PRICE,
     MAX_CHECKS,
     PROGRESS_EVERY,
     SEND_RETRIES,
@@ -55,6 +57,7 @@ from app.config import (
 from app.fragment import (
     MIN_BID,
     SALE_PRICE,
+    cheap_four_char as fragment_cheap_four,
     fetch as fragment_fetch,
     summary as fragment_summary,
 )
@@ -73,14 +76,14 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("username-bot")
 
 KEYBOARD = ReplyKeyboardMarkup(
-    [["5 символов", "6 символов"], ["Стоп"]],
+    [["5 символов", "6 символов"], ["4 символа дешево"], ["Стоп"]],
     resize_keyboard=True,
     one_time_keyboard=False,
 )
 
 # Клавиатура покоя: после остановки «Стоп» не нужен.
 KEYBOARD_IDLE = ReplyKeyboardMarkup(
-    [["5 символов", "6 символов"]],
+    [["5 символов", "6 символов"], ["4 символа дешево"]],
     resize_keyboard=True,
     one_time_keyboard=False,
 )
@@ -92,6 +95,9 @@ WELCOME = (
     "1. Нажми «5 символов» или «6 символов».\n"
     "2. Напиши, сколько свободных имён найти.\n"
     "3. Бот проверит имена через Telegram и пришлёт найденные.\n\n"
+    "Кнопка «4 символа дешево» — покажет дешёвые 4-символьные юзернеймы\n"
+    "с Fragment (fragment.com): имя и цена в TON. Это не свободные имена,\n"
+    "а выставленные на продажу лоты — их можно купить на Fragment.\n\n"
     "Остановить поиск — кнопка «Стоп» внизу или слово «стоп».\n\n"
     "Сначала админ должен выдать квоту: /ad <твой id> <сколько>.\n"
     "Свободное имя не может быть выставлено на продажу в Fragment: "
@@ -276,6 +282,50 @@ async def _ask_count(update: Update, context: ContextTypes.DEFAULT_TYPE, length:
         f"По квоте доступно: {limit}.\n"
         "Напиши число."
     )
+
+
+async def _cheap_four(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Показать дешёвые 4-символьные юзернеймы с Fragment.
+
+    Это не свободные имена, а лоты на продажу: бот просто собирает их
+    с Fragment и присылает список с ценами. Квота не тратится.
+    """
+    message = update.message
+    if message is None:
+        return
+    if context.user_data.get("busy"):
+        await _send(context, message.chat_id, "Поиск уже идёт. Останови кнопкой «Стоп».")
+        return
+
+    context.user_data["busy"] = True
+    context.user_data["stop"] = False
+    try:
+        await _send(
+            context,
+            message.chat_id,
+            f"Ищу дешёвые 4-символьные на Fragment (до {CHEAP_MAX_PRICE} TON)…",
+        )
+        records = await asyncio.to_thread(
+            fragment_cheap_four, CHEAP_MAX_PRICE, CHEAP_LIMIT
+        )
+        if not records:
+            await _send(
+                context, message.chat_id, "Ничего не нашёл.", reply_markup=KEYBOARD_IDLE
+            )
+            return
+
+        lines = [f"Дешёвые 4-символьные (до {CHEAP_MAX_PRICE} TON):"]
+        for record in records:
+            lines.append(
+                f"• @{record.name} — {_fmt_price(record.price)} TON"
+            )
+        lines.append(f"\nВсего: {len(records)}. Ссылка: https://fragment.com")
+        await _send(
+            context, message.chat_id, "\n".join(lines), reply_markup=KEYBOARD_IDLE
+        )
+    finally:
+        context.user_data["busy"] = False
+        context.user_data["stop"] = False
 
 
 async def _search(
@@ -485,9 +535,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _ask_count(update, context, 5)
     elif text in ("6 символов", "6", "6 symbols"):
         await _ask_count(update, context, 6)
+    elif text in ("4 символа дешево", "4 символа", "4 cheap", "дешевые 4"):
+        await _cheap_four(update, context)
     else:
         await update.message.reply_text(
-            "Нажми кнопку «5 символов» или «6 символов».", reply_markup=KEYBOARD
+            "Нажми кнопку «5 символов», «6 символов» или «4 символа дешево».",
+            reply_markup=KEYBOARD,
         )
 
 
