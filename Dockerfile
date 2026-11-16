@@ -5,14 +5,16 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
+# Системные библиотеки:
+#  • gcc — собрать tgcrypto (C-расширение, его требует opentele);
+#  • libglib2.0-0, libgl1 — нужны PyQt5 для конвертации tdata.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libglib2.0-0 libgl1 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Зависимости — отдельным слоем, чтобы не переустанавливать при правках кода.
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
-# opentele (конвертация tdata) тянет PyQt5, которому нужны системные библиотеки.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libglib2.0-0 libgl1 \
-    && rm -rf /var/lib/apt/lists/*
 
 # Код бота.
 COPY bot.py .
