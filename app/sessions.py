@@ -151,3 +151,25 @@ def list_accounts(session_dir: Path | None = None) -> list[Account]:
         if account.session_path.name not in in_dir:
             accounts.append(account)
     return accounts
+
+
+# ---------- Приём сессии файлом из чата ----------
+def session_file_name(file_name: str) -> str:
+    """Привести имя присланного файла к безопасному «*.session»."""
+    name = Path(file_name or "session").name
+    if not name.lower().endswith(".session"):
+        name += ".session"
+    return name
+
+
+def save_session(file_name: str, data: bytes) -> Path:
+    """Сохранить присланный файл сессии в sessions/ и вернуть путь."""
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    path = SESSION_DIR / session_file_name(file_name)
+    path.write_bytes(data)
+    return path
+
+
+def account_from_file(session_path: Path) -> Account | None:
+    """Собрать аккаунт по файлу сессии (None — ключей не нашлось)."""
+    return _account_for(session_path)

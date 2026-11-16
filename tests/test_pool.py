@@ -203,3 +203,45 @@ def test_check_one_waits_for_delay(monkeypatch):
     assert sleeps == []  # первый запрос — без ожидания
     asyncio.run(pool.check_one("bb"))
     assert sleeps and 9 < sleeps[0] <= 10
+
+# ---------- Добавление аккаунта на лету ----------
+class _NewClient:
+    """Клиент для add_account: отвечает, авторизован он или нет."""
+
+    def __init__(self, authorized: bool) -> None:
+        self.authorized = authorized
+        self.disconnected = False
+
+    async def connect(self) -> None:
+        return None
+
+    async def is_user_authorized(self) -> bool:
+        return self.authorized
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+
+def test_add_account_joins_pool(monkeypatch):
+    """Новый аккаунт подключается и встаёт в строй."""
+    client = _NewClient(authorized=True)
+    monkeypatch.setattr(pool_module, "make_client", lambda account: client)
+
+    pool = _pool([_Client("acc0")])
+    added = asyncio.run(pool.add_account(_account(9)))
+
+    assert added is True
+    assert pool.alive_count == 2
+    assert pool.is_alive() is True
+
+
+def test_add_account_rejects_unauthorized(monkeypatch):
+    """Отозванная сессия не встаёт в строй, но и не роняет пул."""
+    client = _NewClient(authorized=False)
+    monkeypatch.setattr(pool_module, "make_client", lambda account: client)
+
+    pool = _pool([_Client("acc0")])
+    added = asyncio.run(pool.add_account(_account(9)))
+
+    assert added is False
+    assert pool.alive_count == 1

@@ -61,6 +61,12 @@ from app.fragment import (
 from app.generator import generate
 from app.mtproto_check import FloodLimited
 from app.pool import AccountPool
+from app.sessions import (
+    SESSION_DIR,
+    account_from_file,
+    save_session,
+    session_file_name,
+)
 from app import quota
 
 logging.basicConfig(
@@ -93,6 +99,8 @@ WELCOME = (
     "2. Напиши, сколько свободных имён найти.\n"
     "3. Бот проверит имена через Telegram и пришлёт найденные.\n\n"
     "Остановить поиск — кнопка «Стоп» внизу или слово «стоп».\n\n"
+    "Добавить аккаунт для проверки: админ кидает боту файл .session в чат —\n"
+    "бот сразу подключит его.\n\n"
     "Сначала админ должен выдать квоту: /ad <твой id> <сколько>.\n"
     "Свободное имя не может быть выставлено на продажу в Fragment: "
     "туда попадают только уже занятые имена."
@@ -108,6 +116,10 @@ NO_QUOTA_TEXT = (
     "Попроси админа: /ad {user_id} <сколько>\n"
     "Твой id: {user_id}"
 )
+
+# Сколько байт принимаем в файле сессии: .session — это SQLite на десятки КБ,
+# всё, что заведомо больше, валидной сессией быть не может.
+MAX_SESSION_BYTES = 5 * 1024 * 1024
 
 
 def _fmt_price(value: float | None) -> str:
@@ -589,6 +601,90 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Ошибка при обработке обновления: %s", context.error)
 
 
+# ---------- Приём сессии файлом ----------
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Принять файл .session в чат и подключить аккаунт на лету.
+
+    Файл сессии — это полный доступ к аккаунту, поэтому принимаем его только
+    от админов. Ключи api_id/api_hash берутся из mtproto_keys.txt или из
+    переменных окружения (json рядом с сессией не обязателен).
+    """
+    message = update.message
+    if message is None or message.document is None:
+        return
+    user_id = update.effective_user.id if update.effective_user else 0
+    if not quota.is_admin(user_id):
+        await message.reply_text("Присылать сессии могут только админы.")
+        return
+
+    document = message.document
+    file_name = document.file_name or "session.session"
+    if document.file_size and document.file_size > MAX_SESSION_BYTES:
+        await message.reply_text("Файл слишком большой для сессии Telegram.")
+        return
+
+    await _send(context, message.chat_id, "Получил файл, подключаю…")
+
+    # Скачиваем файл в sessions/ под безопасным именем.
+    target = SESSION_DIR / session_file_name(file_name)
+    try:
+        SESSION_DIR.mkdir(parents=True, exist_ok=True)
+        await document.get_file().download_to_drive(str(target))
+    except Exception:
+        logger.exception("Не скачал файл сессии")
+        await _send(context, message.chat_id, "Не смог скачать файл. Попробуй ещё раз.")
+        return
+
+    # Проверяем, что это действительно сессия Telethon (файл SQLite).
+    try:
+        head = target.open("rb").read(16)
+        target.close()
+    except OSError:
+        head = b""
+    if not head.startswith(b"SQLite format 3"):
+        target.unlink(missing_ok=True)
+        await _send(
+            context,
+            message.chat_id,
+            "Это не файл сессии Telegram (.session). Пришли именно .session.",
+        )
+        return
+
+    account = account_from_file(target)
+    if account is None:
+        await _send(
+            context,
+            message.chat_id,
+            "Не нашёл ключей MTProto. Положи mtproto_keys.txt или задай "
+            "TELETHON_API_ID и TELETHON_API_HASH.",
+        )
+        return
+
+    pool = _pool(context)
+    if pool is None:
+        await _send(
+            context,
+            message.chat_id,
+            "Пул аккаунтов не запущен. Перезапусти бота.",
+        )
+        return
+
+    ok = await pool.add_account(account)
+    if ok:
+        await _send(
+            context,
+            message.chat_id,
+            f"✅ Аккаунт добавлен. На связи: {pool.alive_count}.",
+        )
+    else:
+        await _send(
+            context,
+            message.chat_id,
+            "Файл сохранён, но аккаунт не авторизован — сессия отозвана или "
+            "не подошла. Попробуй другую сессию.",
+        )
+
+
 async def _post_init(application: Application) -> None:
     """Поднять пул аккаунтов при старте бота."""
     quota.init_db()
@@ -636,6 +732,7 @@ def main() -> None:
         application.add_handler(CommandHandler("status", status))
         application.add_handler(CommandHandler("ad", admin_quota))
         application.add_handler(CallbackQueryHandler(stop_search, pattern="^stop$"))
+        application.add_handler(MessageHandler(filters.Document.ALL, on_document))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
         application.add_error_handler(on_error)
         logger.info("Бот запущен")

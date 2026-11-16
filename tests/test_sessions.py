@@ -140,3 +140,34 @@ def test_account_keeps_title_without_secret():
 
     assert account.title == "272596087"
     assert account.session_path.name == "272596087_telethon"
+
+
+# ---------- Приём сессии файлом ----------
+def test_session_file_name_adds_extension():
+    """Имя без расширения получает .session, чужой путь отбрасывается."""
+    assert sessions.session_file_name("272596087_telethon") == "272596087_telethon.session"
+    assert sessions.session_file_name("phone.session") == "phone.session"
+    assert sessions.session_file_name("C:\\evil\\phone.session") == "phone.session"
+
+
+def test_save_session_writes_to_folder(tmp_path, monkeypatch):
+    """Присланный файл ложится в sessions/ под безопасowym именем."""
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path / "sessions")
+
+    path = sessions.save_session("../../phone.session", b"SQLite format 3\x00")
+
+    assert path == tmp_path / "sessions" / "phone.session"
+    assert path.read_bytes().startswith(b"SQLite format 3")
+
+
+def test_account_from_file_uses_common_keys(tmp_path, monkeypatch):
+    """Аккаунт собирается по файлу, ключи берутся общие."""
+    monkeypatch.setattr(sessions, "_load_keys", lambda: (555, "common"))
+    session = tmp_path / "272596099.session"
+    session.write_bytes(b"SQLite format 3\x00")
+
+    account = sessions.account_from_file(session)
+
+    assert account is not None
+    assert account.api_id == 555
+    assert account.title == "272596099"

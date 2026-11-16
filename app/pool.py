@@ -115,6 +115,36 @@ class AccountPool:
         for client in clients:
             await _safe_disconnect(client)
 
+    async def add_account(self, account: Account) -> bool:
+        """Подключить новый аккаунт на лету (аккаунт пришёл файлом в чат).
+
+        :return: True, если аккаунт авторизован и встал в строй.
+        """
+        # Свободный индекс, который ещё не занят и не в мёртвых.
+        index = 0
+        while index in self._clients or index in self._dead:
+            index += 1
+
+        client = make_client(account)
+        try:
+            await client.connect()
+            authorized = await client.is_user_authorized()
+        except Exception as exc:
+            logger.warning(
+                "Аккаунт %s: не подключился (%s)", account.title, type(exc).__name__
+            )
+            await _safe_disconnect(client)
+            return False
+        if not authorized:
+            logger.warning("Аккаунт %s: сессия не авторизована", account.title)
+            await _safe_disconnect(client)
+            return False
+
+        self.accounts.append(account)
+        self._clients[index] = client
+        logger.info("Аккаунт %s добавлен, на связи: %d", account.title, len(self._clients))
+        return True
+
     # ---------- Проверка ----------
 
     def _pick(self) -> int | None:
