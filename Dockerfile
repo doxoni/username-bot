@@ -6,10 +6,12 @@ FROM python:3.12-slim
 WORKDIR /app
 
 # Системные библиотеки:
-#  • gcc — собрать tgcrypto (C-расширение, его требует opentele);
+#  • build-essential — gcc и заголявки glibc (stdint.h и др.) для сборки
+#    tgcrypto, C-расширения, которое требует opentele. Одного gcc мало:
+#    без libc6-dev сборка падает на «stdint.h: No such file or directory».
 #  • libglib2.0-0, libgl1 — нужны PyQt5 для конвертации tdata.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc libglib2.0-0 libgl1 \
+    && apt-get install -y --no-install-recommends build-essential libglib2.0-0 libgl1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Зависимости — отдельным слоем, чтобы не переустанавливать при правках кода.
