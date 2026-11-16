@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Контейнер username-bot для хостинга (Northflank и аналоги).
+# Контейнер username-bot для хостинга (Hugging Face Spaces и аналоги).
 # Секреты (токен, ключи MTProto) берутся из переменных окружения, не из образа.
 FROM python:3.12-slim
 

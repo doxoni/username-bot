@@ -1,3 +1,13 @@
+---
+title: Username Bot
+emoji: 🤖
+colorFrom: blue
+colorTo: green
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # username-bot
 
 Телеграм-бот для поиска свободных юзернеймов.

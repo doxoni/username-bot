@@ -22,6 +22,7 @@ Telegram зарезервировал после удаления аккаунт
 
 import asyncio
 import logging
+import os
 import time
 
 from telegram import (
@@ -58,6 +59,7 @@ from app.fragment import (
     fetch as fragment_fetch,
     summary as fragment_summary,
 )
+from app.health import start as start_health
 from app.generator import generate
 from app.mtproto_check import FloodLimited
 from app.pool import AccountPool
@@ -705,6 +707,11 @@ async def _post_shutdown(application: Application) -> None:
 
 def main() -> None:
     """Запустить бота в режиме long polling."""
+    # На хостинге контейнер обязан слушать порт, иначе площадка считает его
+    # упавшим. SPACE_ID выставляет сама Hugging Face Spaces, локально его нет.
+    if os.environ.get("SPACE_ID"):
+        start_health(7860)
+
     # Python 3.14: get_event_loop() больше не создаёт loop сам,
     # поэтому создаём и ставим его явно до запуска бота.
     loop = asyncio.new_event_loop()

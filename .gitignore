@@ -15,6 +15,8 @@ quota.db
 admins.txt
 # Ключ API хостинга (Northflank)
 northflank_key.txt
+# Ключ Hugging Face для деплоя на Spaces
+hf_key.txt
 
 # Python
 __pycache__/
