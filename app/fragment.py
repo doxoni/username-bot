@@ -11,13 +11,26 @@
 """
 
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 SEARCH_URL = "https://fragment.com/?query={query}"
 USER_AGENT = "Mozilla/5.0"
+
+# Сколько секунд держим готовый список дешёвых имён, чтобы повторное нажатие
+# кнопки отвечало мгновенно, а не дёргало Fragment снова.
+CHEAP_CACHE_TTL = 900
+
+# Кэш: ключ (max_price, limit) -> (момент, список).
+_cheap_cache: dict[tuple, tuple[float, list["Record"]]] = {}
+
+# Сколько страниц качаем одновременно. 27 запросов в 8 потоков — быстрее,
+# чем по одному, и Fragment не успевает придушить.
+_CHEAP_WORKERS = 10
 
 # Префиксы для обхода: пустой запрос (выдаёт «избранное») плюс все латинские
 # буквы. Одной буквы Fragment отдаёт немного, но вместе они покрывают все
@@ -134,15 +147,16 @@ def summary(name: str, prefix_len: int = 4, limit: int = 20) -> dict:
 
 
 # ---------- Дешёвые 4-символьные лоты ----------
-def _collect_cheap(prefix: str) -> list[Record]:
+def _collect_cheap(prefix: str, timeout: float = 8.0) -> list[Record]:
     """Записи с одной страницы поиска (пустой список при ошибке сети)."""
-    return fetch(prefix)
+    return fetch(prefix, timeout=timeout)
 
 
 def cheap_four_char(
     max_price: float | None = None,
     limit: int = 30,
-    timeout: float = 15.0,
+    timeout: float = 8.0,
+    use_cache: bool = True,
 ) -> list[Record]:
     """Вернуть дешёвые 4-символьные юзернеймы с Fragment.
 
@@ -150,13 +164,25 @@ def cheap_four_char(
     по всем латинским буквам и пустому запросу, собираем имена ровно из
     четырёх символов и оставляем самые дешёвые (по минимальной цене).
 
+    Результат кэшируется на CHEAP_CACHE_TTL секунд: повторное нажатие кнопки
+    отвечает мгновенно, не дёргая Fragment снова.
+
     :param max_price: верхняя граница цены в TON (включительно); None — без границы.
     :param limit: сколько записей вернуть максимум.
+    :param use_cache: брать из кэша, если он свежий.
     :return: список Record, отсортированный по цене по возрастанию.
     """
+    key = (max_price, limit)
+    now = time.monotonic()
+    if use_cache:
+        cached = _cheap_cache.get(key)
+        if cached is not None and now - cached[0] < CHEAP_CACHE_TTL:
+            return list(cached[1])
+
     best: dict[str, Record] = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for records in pool.map(_collect_cheap, CHEAP_PREFIXES):
+    worker = partial(_collect_cheap, timeout=timeout)
+    with ThreadPoolExecutor(max_workers=_CHEAP_WORKERS) as pool:
+        for records in pool.map(worker, CHEAP_PREFIXES):
             for record in records:
                 if len(record.name) != 4 or record.price is None:
                     continue
@@ -165,5 +191,7 @@ def cheap_four_char(
                 current = best.get(record.name)
                 if current is None or record.price < current.price:
                     best[record.name] = record
-    items = sorted(best.values(), key=lambda r: (r.price, r.name))
-    return items[:limit]
+    items = sorted(best.values(), key=lambda r: (r.price, r.name))[:limit]
+
+    _cheap_cache[key] = (time.monotonic(), items)
+    return items

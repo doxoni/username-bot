@@ -5,6 +5,7 @@ import io
 
 import pytest
 
+import app.fragment as fragment
 from app.fragment import (
     MIN_BID,
     SALE_PRICE,
@@ -15,6 +16,15 @@ from app.fragment import (
     find_similar,
     summary,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_cheap_cache():
+    """Кэш дешёвых имён общий для модуля — чистим перед каждым тестом."""
+    fragment._cheap_cache.clear()
+    yield
+    fragment._cheap_cache.clear()
+
 
 HTML = """
 <tr class="tm-row-selectable">
