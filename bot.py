@@ -23,6 +23,8 @@ Telegram зарезервировал после удаления аккаунт
 import asyncio
 import logging
 import os
+import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -66,6 +68,12 @@ from app.health import start as start_health
 from app.generator import generate
 from app.mtproto_check import FloodLimited
 from app.pool import AccountPool
+from app.tdata import (
+    is_tdata_archive,
+    looks_like_tdata,
+    to_session,
+    unpack_tdata,
+)
 from app.sessions import (
     SESSION_DIR,
     account_from_file,
@@ -106,8 +114,10 @@ WELCOME = (
     "2. Напиши, сколько свободных имён найти.\n"
     "3. Бот проверит имена через Telegram и пришлёт найденные.\n\n"
     "Остановить поиск — кнопка «Стоп» внизу или слово «стоп».\n\n"
-    "Добавить аккаунт для проверки: админ кидает боту файл .session в чат —\n"
-    "бот сразу подключит его.\n\n"
+    "Добавить аккаунт для проверки (только админ), три способа на выбор:\n"
+    "• файлом .session + .json в чат;\n"
+    "• архивом tdata (Telegram Desktop);\n"
+    "• командой /add — по номеру телефона (телефон → код → пароль 2FA).\n\n"
     "Сначала админ должен выдать квоту: /ad <твой id> <сколько>.\n"
     "Свободное имя не может быть выставлено на продажу в Fragment: "
     "туда попадают только уже занятые имена."
@@ -127,6 +137,9 @@ NO_QUOTA_TEXT = (
 # Сколько байт принимаем в файле сессии: .session — это SQLite на десятки КБ,
 # всё, что заведомо больше, валидной сессией быть не может.
 MAX_SESSION_BYTES = 5 * 1024 * 1024
+
+# Telegram не отдаёт боту файлы больше 20 МБ — архив tdata крупнее не скачать.
+MAX_TDATA_BYTES = 20 * 1024 * 1024
 
 
 def _fmt_price(value: float | None) -> str:
@@ -480,13 +493,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Реакция на кнопки длины, ввод числа и слово «стоп»."""
+    """Реакция на кнопки длины, ввод числа, «стоп» и шаги /add."""
     if update.message is None:
         return
-    text = (update.message.text or "").strip().lower()
+    raw = (update.message.text or "").strip()
+    text = raw.lower()
     if text in ("стоп", "stop", "останови", "хватит"):
         context.user_data["stop"] = True
+        await _cancel_add_account(context)
         await update.message.reply_text("⏹ Останавливаю…")
+        return
+
+    # Шаги добавления аккаунта по номеру важнее кнопок.
+    if await _handle_add_step(update, context, raw):
         return
 
     ask_length = context.user_data.get("ask_length")
@@ -727,13 +746,16 @@ async def _handle_keys(context: ContextTypes.DEFAULT_TYPE, message) -> None:
 
 
 async def _handle_document(context: ContextTypes.DEFAULT_TYPE, message) -> None:
-    """Разобрать один присланный файл: ключи, сессия или что-то чужое."""
+    """Разобрать один присланный файл: ключи, сессия, tdata или чужое."""
     file_name = (message.document.file_name or "").lower()
     if file_name.endswith(".json"):
         await _handle_keys(context, message)
         return
     if file_name.endswith(".session"):
         await _handle_session(context, message)
+        return
+    if file_name.endswith(".zip"):
+        await _handle_tdata_archive(context, message)
         return
     await _send(
         context,
@@ -743,13 +765,89 @@ async def _handle_document(context: ContextTypes.DEFAULT_TYPE, message) -> None:
 
 
 async def _handle_documents(context: ContextTypes.DEFAULT_TYPE, messages: list) -> None:
-    """Разобрать альбом: ключи первыми — сессия ищет json рядом с собой."""
+    """Разобрать альбом: ключи первыми, файлы tdata — пачкой в папку."""
+    if any(looks_like_tdata(m.document.file_name or "") for m in messages):
+        await _handle_tdata_files(context, messages)
+        return
     ordered = sorted(
         messages,
         key=lambda m: 0 if (m.document.file_name or "").lower().endswith(".json") else 1,
     )
     for message in ordered:
         await _handle_document(context, message)
+
+
+async def _handle_tdata_archive(context: ContextTypes.DEFAULT_TYPE, message) -> None:
+    """Принять архив с tdata, распаковать и собрать сессию."""
+    document = message.document
+    chat_id = message.chat_id
+    if document.file_size and document.file_size > MAX_TDATA_BYTES:
+        await message.reply_text(
+            "Архив больше 20 МБ — Telegram не отдаст его боту. "
+            "Пришли .session или файлы tdata по отдельности."
+        )
+        return
+
+    await _send(context, chat_id, "Распаковываю tdata…")
+    workdir = Path(tempfile.mkdtemp(prefix="tdata_"))
+    archive = workdir / "tdata.zip"
+    try:
+        if not await _save_document(document, archive):
+            await _send(context, chat_id, "Не смог скачать архив. Попробуй ещё раз.")
+            return
+        if not await asyncio.to_thread(is_tdata_archive, archive):
+            await _send(
+                context,
+                chat_id,
+                "В архиве нет файлов tdata. Пришли архив с папкой tdata.",
+            )
+            return
+        tdata_dir = await asyncio.to_thread(unpack_tdata, archive, workdir / "unpacked")
+        if tdata_dir is None:
+            await _send(
+                context,
+                chat_id,
+                "Внутри нет папки tdata. Пришли архив с папкой tdata.",
+            )
+            return
+        session_stem = SESSION_DIR / f"tdata_{int(time.time())}"
+        ok = await to_session(tdata_dir, session_stem)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    if not ok:
+        await _send(
+            context, chat_id, "Не смог собрать сессию из tdata. Попробуй прислать .session."
+        )
+        return
+    await _connect_session_file(context, chat_id, session_stem.with_suffix(".session"))
+
+
+async def _handle_tdata_files(context: ContextTypes.DEFAULT_TYPE, messages: list) -> None:
+    """Собрать сессию из файлов tdata, присланных альбомом."""
+    chat_id = messages[0].chat_id
+    await _send(context, chat_id, "Собираю сессию из файлов tdata…")
+
+    workdir = Path(tempfile.mkdtemp(prefix="tdata_"))
+    tdata_dir = workdir / "tdata"
+    tdata_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for message in messages:
+            name = Path(message.document.file_name or "file").name
+            await _save_document(message.document, tdata_dir / name)
+        session_stem = SESSION_DIR / f"tdata_{int(time.time())}"
+        ok = await to_session(tdata_dir, session_stem)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    if not ok:
+        await _send(
+            context,
+            chat_id,
+            "Не смог собрать сессию из файлов tdata. Лучше пришли архив с папкой tdata.",
+        )
+        return
+    await _connect_session_file(context, chat_id, session_stem.with_suffix(".session"))
 
 
 async def _flush_media_group(
@@ -797,6 +895,176 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     await _handle_document(context, message)
+
+
+# ---------- Добавление аккаунта по номеру ----------
+async def add_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/add — добавить аккаунт по номеру телефона (телефон → код → 2FA)."""
+    message = update.message
+    if message is None:
+        return
+    user_id = update.effective_user.id if update.effective_user else 0
+    if not quota.is_admin(user_id):
+        await message.reply_text("Добавлять аккаунты могут только админы.")
+        return
+    await _cancel_add_account(context)
+    context.user_data["add_step"] = "phone"
+    await message.reply_text(
+        "Пришли номер телефона в формате +380XXXXXXXXX.\n"
+        "Я запрошу код из Telegram, потом спрошу пароль 2FA, если он включён.\n"
+        "Отменить — «стоп»."
+    )
+
+
+async def _cancel_add_account(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Забыть начатый ввод аккаунта и отключить клиент."""
+    client = context.user_data.pop("add_client", None)
+    context.user_data.pop("add_phone", None)
+    context.user_data.pop("add_step", None)
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def _begin_login(phone: str):
+    """Создать клиент и запросить код.
+
+    :return: (клиент, уже_авторизован).
+    """
+    from telethon import TelegramClient
+
+    from app.mtproto_check import _load_keys
+
+    api_id, api_hash = _load_keys()
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    client = TelegramClient(str(SESSION_DIR / phone.lstrip("+")), api_id, api_hash)
+    await client.connect()
+    if await client.is_user_authorized():
+        return client, True
+    await client.send_code_request(phone)
+    return client, False
+
+
+async def _finish_add_account(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, client, phone: str
+) -> None:
+    """Сохранить сессию, отключить клиент и подключить аккаунт в пул."""
+    try:
+        await client.session.save()
+    except Exception:
+        logger.warning("Не сохранил сессию", exc_info=True)
+    target = SESSION_DIR / f"{phone.lstrip('+')}.session"
+    await _cancel_add_account(context)
+    await _connect_session_file(context, chat_id, target)
+
+
+async def _handle_add_step(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str
+) -> bool:
+    """Сделать шаг ввода аккаунта по номеру. True — текст был по делу."""
+    step = context.user_data.get("add_step")
+    if step is None:
+        return False
+
+    message = update.message
+    chat_id = message.chat_id
+    user_id = update.effective_user.id if update.effective_user else 0
+    if not quota.is_admin(user_id):
+        await _cancel_add_account(context)
+        await _send(context, chat_id, "Добавлять аккаунты могут только админы.")
+        return True
+
+    if step == "phone":
+        phone = text.strip()
+        if not phone.startswith("+"):
+            phone = "+" + phone
+        if not phone[1:].isdigit() or len(phone[1:]) < 7:
+            await _send(context, chat_id, "Не похоже на номер. Формат: +380XXXXXXXXX.")
+            return True
+        await _send(context, chat_id, "Запрашиваю код…")
+        try:
+            client, authorized = await _begin_login(phone)
+        except Exception as exc:
+            await _cancel_add_account(context)
+            logger.warning("Не начал вход: %s", type(exc).__name__)
+            await _send(context, chat_id, "Не отправил код. Попробуй ещё раз: /add")
+            return True
+
+        context.user_data["add_client"] = client
+        context.user_data["add_phone"] = phone
+        if authorized:
+            await _finish_add_account(context, chat_id, client, phone)
+        else:
+            context.user_data["add_step"] = "code"
+            await _send(context, chat_id, "Код отправлен. Пришли его сюда.")
+        return True
+
+    if step in ("code", "password"):
+        client = context.user_data.get("add_client")
+        phone = context.user_data.get("add_phone")
+        if client is None or not phone:
+            await _cancel_add_account(context)
+            await _send(context, chat_id, "Сессия потеряна. Начни заново: /add")
+            return True
+
+        from telethon.errors import (
+            FloodWaitError,
+            PasswordHashInvalidError,
+            PhoneCodeExpiredError,
+            PhoneCodeInvalidError,
+            SessionPasswordNeededError,
+        )
+
+        if step == "code":
+            code = text.replace(" ", "").replace("-", "").replace(".", "").strip()
+            try:
+                await client.sign_in(phone, code)
+            except SessionPasswordNeededError:
+                context.user_data["add_step"] = "password"
+                await _send(context, chat_id, "Включён пароль 2FA. Пришли его.")
+                return True
+            except PhoneCodeInvalidError:
+                await _send(context, chat_id, "Код неверный. Пришли ещё раз.")
+                return True
+            except PhoneCodeExpiredError:
+                await _cancel_add_account(context)
+                await _send(context, chat_id, "Код истёк. Начни заново: /add")
+                return True
+            except FloodWaitError as exc:
+                await _cancel_add_account(context)
+                await _send(
+                    context, chat_id, f"Telegram придержал на {exc.seconds} с. Попробуй позже."
+                )
+                return True
+            except Exception as exc:
+                await _cancel_add_account(context)
+                logger.warning("Не вошёл по коду: %s", type(exc).__name__)
+                await _send(context, chat_id, "Не вошёл. Попробуй заново: /add")
+                return True
+        else:  # password
+            try:
+                await client.sign_in(password=text)
+            except PasswordHashInvalidError:
+                await _send(context, chat_id, "Пароль неверный. Пришли ещё раз.")
+                return True
+            except FloodWaitError as exc:
+                await _cancel_add_account(context)
+                await _send(
+                    context, chat_id, f"Telegram придержал на {exc.seconds} с. Попробуй позже."
+                )
+                return True
+            except Exception as exc:
+                await _cancel_add_account(context)
+                logger.warning("Не вошёл по паролю: %s", type(exc).__name__)
+                await _send(context, chat_id, "Не вошёл. Попробуй заново: /add")
+                return True
+
+        await _finish_add_account(context, chat_id, client, phone)
+        return True
+
+    return False
 
 
 async def _post_init(application: Application) -> None:
@@ -898,6 +1166,7 @@ def main() -> None:
         )
         application.add_handler(CommandHandler("start", start))
         application.add_handler(CommandHandler("check", check_one))
+        application.add_handler(CommandHandler("add", add_account))
         application.add_handler(CommandHandler("status", status))
         application.add_handler(CommandHandler("ad", admin_quota))
         application.add_handler(CallbackQueryHandler(stop_search, pattern="^stop$"))
