@@ -23,6 +23,7 @@ Telegram зарезервировал после удаления аккаунт
 import asyncio
 import logging
 import os
+import threading
 import time
 
 from telegram import (
@@ -696,6 +697,33 @@ async def _post_init(application: Application) -> None:
     except Exception:
         logger.exception("Не удалось поднять аккаунты — проверяю через t.me")
     application.bot_data["pool"] = pool
+    await _setup_webhook(application)
+
+
+async def _setup_webhook(application: Application) -> None:
+    """Поставить или снять вебхук по режиму бота.
+
+    В режиме webhook бот не опрашивает Telegram сам: обновления приходят
+    POST-запросом и заодно будят спящий контейнер. В режиме polling вебхук
+    снимаем — иначе Telegram не отдавал бы обновления через getUpdates.
+    """
+    mode = os.environ.get("TELEGRAM_MODE", "polling").strip().lower()
+    if mode != "webhook":
+        try:
+            await application.bot.delete_webhook()
+        except Exception:
+            logger.debug("Вебхук не снят (или его не было)", exc_info=True)
+        return
+
+    url = os.environ.get("TELEGRAM_WEBHOOK_URL") or (
+        os.environ.get("APP_URL", "").rstrip("/") + "/telegram/webhook"
+    )
+    if not url:
+        logger.warning("Режим webhook, но TELEGRAM_WEBHOOK_URL не задан")
+        return
+    secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET") or None
+    await application.bot.set_webhook(url, secret_token=secret)
+    logger.info("Вебхук установлен: %s", url)
 
 
 async def _post_shutdown(application: Application) -> None:
@@ -705,8 +733,21 @@ async def _post_shutdown(application: Application) -> None:
         await pool.stop()
 
 
+def _serve_web(application: Application, loop: asyncio.AbstractEventLoop) -> None:
+    """Крутить веб-сервер в отдельном потоке: Flask блокирующий."""
+    from app.web import serve
+
+    try:
+        serve(application, loop)
+    except Exception:
+        logger.exception("Веб-сервер упал")
+        os._exit(1)
+
+
 def main() -> None:
-    """Запустить бота в режиме long polling."""
+    """Запустить бота: long polling или webhook по TELEGRAM_MODE."""
+    mode = os.environ.get("TELEGRAM_MODE", "polling").strip().lower()
+
     # На хостинге контейнер обязан слушать порт, иначе площадка считает его
     # упавшим. SPACE_ID выставляет сама Hugging Face Spaces, локально его нет.
     if os.environ.get("SPACE_ID"):
@@ -742,8 +783,22 @@ def main() -> None:
         application.add_handler(MessageHandler(filters.Document.ALL, on_document))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
         application.add_error_handler(on_error)
-        logger.info("Бот запущен")
-        application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+        if mode == "webhook":
+            loop.run_until_complete(application.initialize())
+            loop.run_until_complete(application.start())
+            threading.Thread(
+                target=_serve_web, args=(application, loop), daemon=True
+            ).start()
+            logger.info("Бот запущен в режиме webhook")
+            try:
+                loop.run_forever()
+            finally:
+                loop.run_until_complete(application.stop())
+                loop.run_until_complete(application.shutdown())
+        else:
+            logger.info("Бот запущен")
+            application.run_polling(allowed_updates=Update.ALL_TYPES)
     except KeyboardInterrupt:
         logger.info("Бот остановлен")
     finally:

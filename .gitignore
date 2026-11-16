@@ -17,6 +17,9 @@ admins.txt
 northflank_key.txt
 # Ключ Hugging Face для деплоя на Spaces
 hf_key.txt
+# Ключ Render и секрет вебхука (секрет деплоя, не в Git)
+render_key.txt
+render_env.txt
 
 # Python
 __pycache__/
