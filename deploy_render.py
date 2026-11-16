@@ -99,24 +99,43 @@ def find_service(api: Api, name: str) -> str | None:
         print(f"Список сервисов недоступен [{status}]: {str(body)[:200]}")
         return None
     for item in body:
-        service = item if isinstance(item, dict) else {}
+        service = item.get("service") or item
         if service.get("name") == name:
             return service.get("id")
     return None
 
 
+def find_owner(api: Api) -> str | None:
+    """id владельца аккаунта: Render требует его при создании сервиса."""
+    status, body = api.call("GET", "/owners")
+    if status != 200 or not isinstance(body, list) or not body:
+        print(f"Список владельцев недоступен [{status}]: {str(body)[:200]}")
+        return None
+    first = body[0] or {}
+    owner = first.get("owner") or first
+    return owner.get("id")
+
+
 def create_service(api: Api) -> str | None:
     """Создать веб-сервис из GitHub-репозитория (Docker, бесплатный план)."""
+    owner_id = find_owner(api)
+    if not owner_id:
+        print("Не узнал id владельца аккаунта Render.")
+        return None
+
     payload = {
         "type": "web_service",
         "name": SERVICE_NAME,
+        "ownerId": owner_id,
         "repo": REPO,
         "branch": BRANCH,
         "autoDeploy": "yes",
-        "region": REGION,
         "serviceDetails": {
             "env": "docker",
             "plan": "free",
+            # Регион Render ждёт здесь, а не на верхнем уровне: иначе молча
+            # ставит oregon (США) вместо Франкфурта.
+            "region": REGION,
             "healthCheckPath": "/api/health",
         },
     }
@@ -134,7 +153,8 @@ def service_url(api: Api, service_id: str) -> str:
     status, body = api.call("GET", f"/services/{service_id}")
     if status != 200 or not isinstance(body, dict):
         return ""
-    details = (body.get("service") or {}).get("serviceDetails") or {}
+    # GET /services/{id} отдаёт сам сервис без обёртки «service».
+    details = body.get("serviceDetails") or {}
     return details.get("url", "")
 
 
@@ -149,7 +169,7 @@ def set_env_vars(api: Api, service_id: str, variables: dict[str, str]) -> bool:
     return False
 
 
-def collect_secrets(webhook_url: str, webhook_secret: str) -> dict[str, str]:
+def collect_secrets(webhook_url: str, webhook_secret: str, gist_id: str) -> dict[str, str]:
     """Собрать переменные окружения для сервиса."""
     variables = {
         "TELEGRAM_MODE": "webhook",
@@ -157,6 +177,14 @@ def collect_secrets(webhook_url: str, webhook_secret: str) -> dict[str, str]:
         "TELEGRAM_WEBHOOK_SECRET": webhook_secret,
         "APP_URL": webhook_url[: -len("/telegram/webhook")],
     }
+
+    # Облачное хранилище сессий: приватный Gist переживает пересборку
+    # контейнера, а токен нужен боту, чтобы писать туда файлы.
+    github_token = load_secret("GITHUB_TOKEN", "github_token.txt")
+    if github_token:
+        variables["GITHUB_TOKEN"] = github_token
+    if gist_id:
+        variables["GIST_ID"] = gist_id
 
     token = load_secret("TELEGRAM_TOKEN", "token.txt")
     if token:
@@ -213,16 +241,23 @@ def main() -> None:
 
     saved = _load_saved()
     webhook_secret = saved.get("TELEGRAM_WEBHOOK_SECRET") or secrets.token_urlsafe(32)
+    gist_id = saved.get("GIST_ID", "").strip() or os.environ.get("GIST_ID", "").strip()
 
-    if not set_env_vars(api, service_id, collect_secrets(webhook_url, webhook_secret)):
+    if not set_env_vars(api, service_id, collect_secrets(webhook_url, webhook_secret, gist_id)):
         return
 
     saved["TELEGRAM_WEBHOOK_SECRET"] = webhook_secret
+    if gist_id:
+        saved["GIST_ID"] = gist_id
     _save(saved)
 
     print(f"Готово. Адрес бота: {url}")
     print(f"Вебхук: {webhook_url}")
     print("Секрет вебхука сохранён в render_env.txt")
+    if gist_id:
+        print(f"Облако сессий: GIST_ID {gist_id}")
+    else:
+        print("Облако сессий не настроено: нет GIST_ID")
     print("Деплой запускается автоматически — проверь логи на Render.")
 
 

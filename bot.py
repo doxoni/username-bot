@@ -60,6 +60,7 @@ from app.fragment import (
     fetch as fragment_fetch,
     summary as fragment_summary,
 )
+from app import quota, store
 from app.health import start as start_health
 from app.generator import generate
 from app.mtproto_check import FloodLimited
@@ -653,6 +654,10 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
+    # Сразу отдаём файл в облако: локальная папка живёт только до пересборки.
+    if await asyncio.to_thread(store.backup_session, target):
+        logger.info("Сессия сохранена в облако")
+
     account = account_from_file(target)
     if account is None:
         await _send(
@@ -691,6 +696,16 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def _post_init(application: Application) -> None:
     """Поднять пул аккаунтов при старте бота."""
     quota.init_db()
+
+    # Сессии из облака: у бесплатного контейнера нет постоянного диска, и без
+    # этого аккаунты пропадали бы при каждой пересборке.
+    try:
+        restored = await asyncio.to_thread(store.restore_sessions)
+        if restored:
+            logger.info("Восстановил сессий из облака: %d", restored)
+    except Exception:
+        logger.exception("Не удалось скачать сессии из облака")
+
     pool = AccountPool()
     try:
         await pool.start()

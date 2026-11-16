@@ -17,9 +17,10 @@ admins.txt
 northflank_key.txt
 # Ключ Hugging Face для деплоя на Spaces
 hf_key.txt
-# Ключ Render и секрет вебхука (секрет деплоя, не в Git)
+# Ключ Render, токен GitHub для облака сессий и секрет вебхука (не в Git)
 render_key.txt
 render_env.txt
+github_token.txt
 
 # Python
 __pycache__/
