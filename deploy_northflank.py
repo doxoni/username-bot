@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent
 
 PROJECT_NAME = "username-bot"
 SERVICE_NAME = "username-bot"
-REGION = "europe-west"  # Франкфурт — ближайший к Украине
+REGION = "europe-west-frankfurt"  # Франкфурт — ближайший к Украине
 REPO_URL = "https://github.com/doxoni/username-bot"
 BRANCH = "main"
 
@@ -41,6 +41,19 @@ def load_secret(env_name: str, file_name: str) -> str:
     if path.exists():
         return path.read_text(encoding="utf-8").strip()
     return ""
+
+
+def load_admins() -> str:
+    """id админов из admins.txt строкой через запятую (для ADMIN_IDS)."""
+    path = ROOT / "admins.txt"
+    if not path.exists():
+        return ""
+    ids: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.isdigit():
+            ids.append(line)
+    return ",".join(ids)
 
 
 class Api:
@@ -101,8 +114,16 @@ def create_project(api: Api, name: str) -> str | None:
     return None
 
 
-def service_payload(token: str, api_id: str, api_hash: str) -> dict:
+def service_payload(token: str, api_id: str, api_hash: str, admins: str) -> dict:
     """Описание сервиса: сборка из Dockerfile, переменные окружения."""
+    variables: dict[str, dict] = {
+        "TELEGRAM_TOKEN": {"value": token},
+        "TELETHON_API_ID": {"value": api_id},
+        "TELETHON_API_HASH": {"value": api_hash},
+    }
+    # Админов на хосте иначе не будет: admins.txt в Git не попадает.
+    if admins:
+        variables["ADMIN_IDS"] = {"value": admins}
     return {
         "name": SERVICE_NAME,
         "serviceType": "combined",
@@ -113,13 +134,7 @@ def service_payload(token: str, api_id: str, api_hash: str) -> dict:
                 "repository": {"url": REPO_URL, "branch": BRANCH},
             }
         },
-        "runtimeEnvironment": {
-            "variables": {
-                "TELEGRAM_TOKEN": {"value": token},
-                "TELETHON_API_ID": {"value": api_id},
-                "TELETHON_API_HASH": {"value": api_hash},
-            }
-        },
+        "runtimeEnvironment": {"variables": variables},
     }
 
 
@@ -158,7 +173,7 @@ def main() -> None:
     status, body = api.call(
         "POST",
         f"/v1/projects/{project_id}/services",
-        service_payload(bot_token, api_id, api_hash),
+        service_payload(bot_token, api_id, api_hash, load_admins()),
     )
     _show("Создание сервиса", status, body)
 
