@@ -68,6 +68,25 @@ def test_restore_skips_not_session(tmp_path, monkeypatch):
     assert store.restore_sessions() == 0
 
 
+def test_restore_writes_json_keys(tmp_path, monkeypatch):
+    """Ключи аккаунтов (.json) из облака тоже восстанавливаются."""
+    _turn_on(monkeypatch)
+    monkeypatch.setattr(store, "SESSION_DIR", tmp_path / "sessions")
+    payload = base64.b64encode(b'{"app_id": 1}').decode()
+    monkeypatch.setattr(
+        store,
+        "_call",
+        lambda method, path, body=None: (
+            200,
+            {"files": {"272596087.json": {"content": payload}}},
+        ),
+    )
+
+    assert store.restore_sessions() == 1
+    restored = (tmp_path / "sessions" / "272596087.json").read_bytes()
+    assert restored == b'{"app_id": 1}'
+
+
 def test_restore_survives_cloud_error(tmp_path, monkeypatch):
     """Облако недоступно — бот работает без сессий, а не падает."""
     _turn_on(monkeypatch)

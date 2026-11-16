@@ -171,3 +171,44 @@ def test_account_from_file_uses_common_keys(tmp_path, monkeypatch):
     assert account is not None
     assert account.api_id == 555
     assert account.title == "272596099"
+
+
+# ---------- Приём ключей файлом ----------
+def test_json_file_name_adds_extension():
+    """Имя без расширения получает .json, чужой путь отбрасывается."""
+    assert sessions.json_file_name("272596087") == "272596087.json"
+    assert sessions.json_file_name("keys.json") == "keys.json"
+    assert sessions.json_file_name("C:\\evil\\keys.json") == "keys.json"
+
+
+def test_save_json_writes_to_folder(tmp_path, monkeypatch):
+    """Присланный файл ключей ложится в sessions/ под безопасным именем."""
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path / "sessions")
+
+    path = sessions.save_json("../../272596087.json", b'{"app_id": 1}')
+
+    assert path == tmp_path / "sessions" / "272596087.json"
+    assert path.read_bytes() == b'{"app_id": 1}'
+
+
+def test_find_session_for_json_exact(tmp_path):
+    """Сессия с тем же именем, что и json, находится."""
+    (tmp_path / "272596087.session").write_bytes(b"SQLite format 3\x00")
+
+    found = sessions.find_session_for_json(tmp_path / "272596087.json")
+
+    assert found == tmp_path / "272596087.session"
+
+
+def test_find_session_for_json_telethon_suffix(tmp_path):
+    """Сессия с суффиксом _telethon тоже находится по json."""
+    (tmp_path / "272596087_telethon.session").write_bytes(b"SQLite format 3\x00")
+
+    found = sessions.find_session_for_json(tmp_path / "272596087.json")
+
+    assert found == tmp_path / "272596087_telethon.session"
+
+
+def test_find_session_for_json_missing(tmp_path):
+    """Сессии для ключей нет — возвращается None."""
+    assert sessions.find_session_for_json(tmp_path / "272596087.json") is None

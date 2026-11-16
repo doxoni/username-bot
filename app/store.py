@@ -86,7 +86,8 @@ def restore_sessions() -> int:
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
     restored = 0
     for name, info in (body.get("files") or {}).items():
-        if not name.endswith(".session"):
+        # В облаке лежат и сессии (.session), и ключи аккаунтов (.json).
+        if not (name.endswith(".session") or name.endswith(".json")):
             continue
         try:
             data = base64.b64decode(info.get("content", ""))

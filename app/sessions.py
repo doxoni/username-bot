@@ -162,12 +162,42 @@ def session_file_name(file_name: str) -> str:
     return name
 
 
+def json_file_name(file_name: str) -> str:
+    """Привести имя присланного файла ключей к безопасному «*.json»."""
+    name = Path(file_name or "keys").name
+    if not name.lower().endswith(".json"):
+        name += ".json"
+    return name
+
+
 def save_session(file_name: str, data: bytes) -> Path:
     """Сохранить присланный файл сессии в sessions/ и вернуть путь."""
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
     path = SESSION_DIR / session_file_name(file_name)
     path.write_bytes(data)
     return path
+
+
+def save_json(file_name: str, data: bytes) -> Path:
+    """Сохранить присланный файл ключей в sessions/ и вернуть путь."""
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    path = SESSION_DIR / json_file_name(file_name)
+    path.write_bytes(data)
+    return path
+
+
+def find_session_for_json(json_path: Path) -> Path | None:
+    """Найти файл сессии для присланного json (по имени).
+
+    «272596087.json» -> «272596087.session» или «272596087_telethon.session».
+    """
+    exact = json_path.with_suffix(".session")
+    if exact.exists():
+        return exact
+    stem = json_path.stem
+    for candidate in sorted(json_path.parent.glob(f"{stem}*.session")):
+        return candidate
+    return None
 
 
 def account_from_file(session_path: Path) -> Account | None:

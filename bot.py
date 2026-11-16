@@ -25,6 +25,7 @@ import logging
 import os
 import threading
 import time
+from pathlib import Path
 
 from telegram import (
     InlineKeyboardButton,
@@ -68,6 +69,8 @@ from app.pool import AccountPool
 from app.sessions import (
     SESSION_DIR,
     account_from_file,
+    find_session_for_json,
+    json_file_name,
     save_session,
     session_file_name,
 )
@@ -606,12 +609,172 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ---------- Приём сессии файлом ----------
-async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Принять файл .session в чат и подключить аккаунт на лету.
+# Сколько ждём остальные файлы альбома (медиа-группы), секунды.
+MEDIA_GROUP_WAIT = 1.5
 
-    Файл сессии — это полный доступ к аккаунту, поэтому принимаем его только
-    от админов. Ключи api_id/api_hash берутся из mtproto_keys.txt или из
-    переменных окружения (json рядом с сессией не обязателен).
+
+async def _save_document(document, target: Path) -> bool:
+    """Скачать документ Telegram в файл.
+
+    :return: True, если файл сохранён.
+    """
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        await document.get_file().download_to_drive(str(target))
+        return True
+    except Exception:
+        logger.exception("Не скачал файл %s", target.name)
+        return False
+
+
+async def _is_sqlite(path: Path) -> bool:
+    """Файл похож на сессию Telethon (SQLite)."""
+    try:
+        with path.open("rb") as stream:
+            return stream.read(16).startswith(b"SQLite format 3")
+    except OSError:
+        return False
+
+
+async def _connect_session_file(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, target: Path
+) -> None:
+    """Подключить аккаунт по файлу сессии: облако, пул, ответ в чат."""
+    # Сразу отдаём файл в облако: локальная папка живёт только до пересборки.
+    if await asyncio.to_thread(store.backup_session, target):
+        logger.info("Сессия сохранена в облако")
+
+    account = account_from_file(target)
+    if account is None:
+        await _send(
+            context,
+            chat_id,
+            "Не нашёл ключей MTProto. Положи mtproto_keys.txt или задай "
+            "TELETHON_API_ID и TELETHON_API_HASH.",
+        )
+        return
+
+    pool = _pool(context)
+    if pool is None:
+        await _send(context, chat_id, "Пул аккаунтов не запущен. Перезапусти бота.")
+        return
+
+    ok = await pool.add_account(account)
+    if ok:
+        await _send(context, chat_id, f"✅ Аккаунт добавлен. На связи: {pool.alive_count}.")
+    else:
+        await _send(
+            context,
+            chat_id,
+            "Файл сохранён, но аккаунт не авторизован — сессия отозвана или "
+            "не подошла. Попробуй другую сессию.",
+        )
+
+
+async def _handle_session(context: ContextTypes.DEFAULT_TYPE, message) -> None:
+    """Принять файл .session, проверить и подключить аккаунт."""
+    document = message.document
+    file_name = document.file_name or "session.session"
+    if document.file_size and document.file_size > MAX_SESSION_BYTES:
+        await message.reply_text("Файл слишком большой для сессии Telegram.")
+        return
+
+    await _send(context, message.chat_id, "Получил файл, подключаю…")
+
+    target = SESSION_DIR / session_file_name(file_name)
+    if not await _save_document(document, target):
+        await _send(context, message.chat_id, "Не смог скачать файл. Попробуй ещё раз.")
+        return
+
+    # Проверяем, что это действительно сессия Telethon (файл SQLite).
+    if not await asyncio.to_thread(_is_sqlite, target):
+        target.unlink(missing_ok=True)
+        await _send(
+            context,
+            message.chat_id,
+            "Это не файл сессии Telegram (.session). Пришли именно .session.",
+        )
+        return
+
+    await _connect_session_file(context, message.chat_id, target)
+
+
+async def _handle_keys(context: ContextTypes.DEFAULT_TYPE, message) -> None:
+    """Принять файл .json с ключами и подключить сессию, если она уже есть."""
+    document = message.document
+    file_name = document.file_name or "keys.json"
+    if document.file_size and document.file_size > MAX_SESSION_BYTES:
+        await message.reply_text("Файл слишком большой для ключей.")
+        return
+
+    target = SESSION_DIR / json_file_name(file_name)
+    if not await _save_document(document, target):
+        await _send(context, message.chat_id, "Не смог скачать ключи. Попробуй ещё раз.")
+        return
+
+    # Ключи тоже живут в облаке: иначе пропадут при пересборке контейнера.
+    await asyncio.to_thread(store.backup_session, target)
+
+    session = find_session_for_json(target)
+    if session is None:
+        await _send(
+            context, message.chat_id, "Ключи сохранены. Пришли .session с таким же именем."
+        )
+        return
+
+    await _send(context, message.chat_id, "Ключи получил, подключаю сессию…")
+    await _connect_session_file(context, message.chat_id, session)
+
+
+async def _handle_document(context: ContextTypes.DEFAULT_TYPE, message) -> None:
+    """Разобрать один присланный файл: ключи, сессия или что-то чужое."""
+    file_name = (message.document.file_name or "").lower()
+    if file_name.endswith(".json"):
+        await _handle_keys(context, message)
+        return
+    if file_name.endswith(".session"):
+        await _handle_session(context, message)
+        return
+    await _send(
+        context,
+        message.chat_id,
+        "Пришли .session, .json с ключами или архив с tdata.",
+    )
+
+
+async def _handle_documents(context: ContextTypes.DEFAULT_TYPE, messages: list) -> None:
+    """Разобрать альбом: ключи первыми — сессия ищет json рядом с собой."""
+    ordered = sorted(
+        messages,
+        key=lambda m: 0 if (m.document.file_name or "").lower().endswith(".json") else 1,
+    )
+    for message in ordered:
+        await _handle_document(context, message)
+
+
+async def _flush_media_group(
+    context: ContextTypes.DEFAULT_TYPE, media_group_id: int
+) -> None:
+    """Обработать альбом целиком, когда все файлы дошли."""
+    await asyncio.sleep(MEDIA_GROUP_WAIT)
+    groups = context.bot_data.get("media_groups", {})
+    pending = groups.pop(media_group_id, None)
+    if not pending:
+        return
+    await _handle_documents(context, pending["messages"])
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Принять файлы аккаунта из чата и подключить его на лету.
+
+    Файлы сессии — полный доступ к аккаунту, поэтому принимаем их только
+    от админов. Бот понимает три способа (на выбор, как удобнее):
+      • .session + .json — сессия и ключи (можно альбомом);
+      • tdata — архив с папкой Telegram Desktop (opentele достаёт сессию);
+      • вход по номеру телефона — команда /add.
+
+    Ключи api_id/api_hash берутся из json рядом с сессией, затем из
+    mtproto_keys.txt или переменных окружения.
     """
     message = update.message
     if message is None or message.document is None:
@@ -621,76 +784,19 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await message.reply_text("Присылать сессии могут только админы.")
         return
 
-    document = message.document
-    file_name = document.file_name or "session.session"
-    if document.file_size and document.file_size > MAX_SESSION_BYTES:
-        await message.reply_text("Файл слишком большой для сессии Telegram.")
+    media_group_id = message.media_group_id
+    if media_group_id is not None:
+        # Файлы альбома приходят отдельными сообщениями — соберём их вместе.
+        groups = context.bot_data.setdefault("media_groups", {})
+        pending = groups.setdefault(media_group_id, {"messages": [], "task": None})
+        pending["messages"].append(message)
+        if pending["task"] is None:
+            pending["task"] = asyncio.create_task(
+                _flush_media_group(context, media_group_id)
+            )
         return
 
-    await _send(context, message.chat_id, "Получил файл, подключаю…")
-
-    # Скачиваем файл в sessions/ под безопасным именем.
-    target = SESSION_DIR / session_file_name(file_name)
-    try:
-        SESSION_DIR.mkdir(parents=True, exist_ok=True)
-        await document.get_file().download_to_drive(str(target))
-    except Exception:
-        logger.exception("Не скачал файл сессии")
-        await _send(context, message.chat_id, "Не смог скачать файл. Попробуй ещё раз.")
-        return
-
-    # Проверяем, что это действительно сессия Telethon (файл SQLite).
-    try:
-        head = target.open("rb").read(16)
-        target.close()
-    except OSError:
-        head = b""
-    if not head.startswith(b"SQLite format 3"):
-        target.unlink(missing_ok=True)
-        await _send(
-            context,
-            message.chat_id,
-            "Это не файл сессии Telegram (.session). Пришли именно .session.",
-        )
-        return
-
-    # Сразу отдаём файл в облако: локальная папка живёт только до пересборки.
-    if await asyncio.to_thread(store.backup_session, target):
-        logger.info("Сессия сохранена в облако")
-
-    account = account_from_file(target)
-    if account is None:
-        await _send(
-            context,
-            message.chat_id,
-            "Не нашёл ключей MTProto. Положи mtproto_keys.txt или задай "
-            "TELETHON_API_ID и TELETHON_API_HASH.",
-        )
-        return
-
-    pool = _pool(context)
-    if pool is None:
-        await _send(
-            context,
-            message.chat_id,
-            "Пул аккаунтов не запущен. Перезапусти бота.",
-        )
-        return
-
-    ok = await pool.add_account(account)
-    if ok:
-        await _send(
-            context,
-            message.chat_id,
-            f"✅ Аккаунт добавлен. На связи: {pool.alive_count}.",
-        )
-    else:
-        await _send(
-            context,
-            message.chat_id,
-            "Файл сохранён, но аккаунт не авторизован — сессия отозвана или "
-            "не подошла. Попробуй другую сессию.",
-        )
+    await _handle_document(context, message)
 
 
 async def _post_init(application: Application) -> None:
