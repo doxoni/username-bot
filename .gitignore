@@ -13,6 +13,8 @@ sessions/
 # Счётчики квот и список админов
 quota.db
 admins.txt
+# Ключ API хостинга (Northflank)
+northflank_key.txt
 
 # Python
 __pycache__/

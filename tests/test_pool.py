@@ -245,3 +245,21 @@ def test_add_account_rejects_unauthorized(monkeypatch):
 
     assert added is False
     assert pool.alive_count == 1
+
+
+def test_add_account_fills_gap_from_failed_start(monkeypatch):
+    """Новый аккаунт занимает слот отвалившегося, а не конец списка.
+
+    Иначе индекс клиента не совпадёт с индексом аккаунта и в логах будет
+    чужой title.
+    """
+    pool = AccountPool([_account(0), _account(1), _account(2)])
+    pool._clients = {0: _Client("acc0"), 2: _Client("acc2")}
+    pool._started = True
+
+    client = _NewClient(authorized=True)
+    monkeypatch.setattr(pool_module, "make_client", lambda account: client)
+
+    assert asyncio.run(pool.add_account(_account(9))) is True
+    assert pool.alive_count == 3
+    assert pool.accounts[1].title == "acc9"

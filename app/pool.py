@@ -140,7 +140,13 @@ class AccountPool:
             await _safe_disconnect(client)
             return False
 
-        self.accounts.append(account)
+        # Слот мог освободиться (аккаунт отвалился при старте или позже) —
+        # тогда новый аккаунт занимает именно его, чтобы индекс в accounts
+        # совпадал с индексом клиента.
+        if index < len(self.accounts):
+            self.accounts[index] = account
+        else:
+            self.accounts.append(account)
         self._clients[index] = client
         logger.info("Аккаунт %s добавлен, на связи: %d", account.title, len(self._clients))
         return True

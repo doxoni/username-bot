@@ -151,7 +151,7 @@ def test_session_file_name_adds_extension():
 
 
 def test_save_session_writes_to_folder(tmp_path, monkeypatch):
-    """Присланный файл ложится в sessions/ под безопасowym именем."""
+    """Присланный файл ложится в sessions/ под безопасным именем."""
     monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path / "sessions")
 
     path = sessions.save_session("../../phone.session", b"SQLite format 3\x00")
