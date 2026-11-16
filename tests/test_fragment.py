@@ -5,26 +5,7 @@ import io
 
 import pytest
 
-import app.fragment as fragment
-from app.fragment import (
-    MIN_BID,
-    SALE_PRICE,
-    Record,
-    average_price,
-    cheap_four_char,
-    fetch,
-    find_similar,
-    summary,
-)
-
-
-@pytest.fixture(autouse=True)
-def _clear_cheap_cache():
-    """Кэш дешёвых имён общий для модуля — чистим перед каждым тестом."""
-    fragment._cheap_cache.clear()
-    yield
-    fragment._cheap_cache.clear()
-
+from app.fragment import MIN_BID, SALE_PRICE, average_price, fetch, find_similar, summary
 
 HTML = """
 <tr class="tm-row-selectable">
@@ -126,47 +107,3 @@ def test_summary(monkeypatch):
     assert len(info["records"]) == 2
     assert info["avg_sold"] == pytest.approx(6017)
     assert info["avg_current"] == pytest.approx(771)
-
-
-# ---------- Дешёвые 4-символьные ----------
-def _record(name, price, kind=MIN_BID):
-    return Record(name, price, kind, "Available", "")
-
-
-def test_cheap_four_char_filters_and_sorts(monkeypatch):
-    """Оставляет только 4-символьные дешёвые, сортирует по цене, дедуп."""
-    pages = {
-        "": [_record("lead", 10499), _record("tips", 79900)],
-        "a": [_record("aban", 5050), _record("ajay", 5050), _record("toolong", 100)],
-        "b": [_record("baku", 5050), _record("aban", 4000)],  # дубль дешевле
-        "c": [_record("coop", 100000)],
-    }
-
-    def fake_fetch(query, timeout=15.0):
-        return pages.get(query, [])
-
-    monkeypatch.setattr("app.fragment.fetch", fake_fetch)
-    result = cheap_four_char(max_price=7000, limit=30)
-
-    names = [r.name for r in result]
-    # только 4-символьные и дешёвые
-    assert names == ["aban", "ajay", "baku"]
-    # aban взят по минимальной цене (4000)
-    assert result[0].price == pytest.approx(4000)
-    # сортировка по цене
-    assert [r.price for r in result] == [4000, 5050, 5050]
-
-
-def test_cheap_four_char_limit(monkeypatch):
-    """Не возвращает больше limit записей."""
-    page = [_record(f"ab{n:02d}", 1000 + n) for n in range(10)]
-    monkeypatch.setattr("app.fragment.fetch", lambda q, timeout=15.0: page if q == "" else [])
-    assert len(cheap_four_char(max_price=7000, limit=3)) == 3
-
-
-def test_cheap_four_char_no_price_skipped(monkeypatch):
-    """Записи без цены пропускаются."""
-    page = [_record("nope", None), _record("yepy", 500)]
-    monkeypatch.setattr("app.fragment.fetch", lambda q, timeout=15.0: page if q == "" else [])
-    result = cheap_four_char(max_price=7000)
-    assert [r.name for r in result] == ["yepy"]

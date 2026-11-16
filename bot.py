@@ -46,8 +46,6 @@ from app.config import (
     BOT_CONNECT_TIMEOUT,
     BOT_READ_TIMEOUT,
     BOT_WRITE_TIMEOUT,
-    CHEAP_LIMIT,
-    CHEAP_MAX_PRICE,
     MAX_CHECKS,
     PROGRESS_EVERY,
     SEND_RETRIES,
@@ -57,7 +55,6 @@ from app.config import (
 from app.fragment import (
     MIN_BID,
     SALE_PRICE,
-    cheap_four_char as fragment_cheap_four,
     fetch as fragment_fetch,
     summary as fragment_summary,
 )
@@ -76,14 +73,14 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("username-bot")
 
 KEYBOARD = ReplyKeyboardMarkup(
-    [["5 символов", "6 символов"], ["4 символа дешево"], ["Стоп"]],
+    [["5 символов", "6 символов"], ["Стоп"]],
     resize_keyboard=True,
     one_time_keyboard=False,
 )
 
 # Клавиатура покоя: после остановки «Стоп» не нужен.
 KEYBOARD_IDLE = ReplyKeyboardMarkup(
-    [["5 символов", "6 символов"], ["4 символа дешево"]],
+    [["5 символов", "6 символов"]],
     resize_keyboard=True,
     one_time_keyboard=False,
 )
@@ -95,10 +92,6 @@ WELCOME = (
     "1. Нажми «5 символов» или «6 символов».\n"
     "2. Напиши, сколько свободных имён найти.\n"
     "3. Бот проверит имена через Telegram и пришлёт найденные.\n\n"
-    "Кнопка «4 символа дешево» — покажет 4-символьные юзернеймы с Fragment\n"
-    "(fragment.com): бот спросит, до какой цены искать (в TON), и пришлёт\n"
-    "список с ценами. Это не свободные имена, а выставленные на продажу лоты —\n"
-    "их можно купить на Fragment.\n\n"
     "Остановить поиск — кнопка «Стоп» внизу или слово «стоп».\n\n"
     "Сначала админ должен выдать квоту: /ad <твой id> <сколько>.\n"
     "Свободное имя не может быть выставлено на продажу в Fragment: "
@@ -283,70 +276,6 @@ async def _ask_count(update: Update, context: ContextTypes.DEFAULT_TYPE, length:
         f"По квоте доступно: {limit}.\n"
         "Напиши число."
     )
-
-
-async def _ask_cheap_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Спросить, до какой цены искать дешёвые 4-символьные лоты."""
-    message = update.message
-    if message is None:
-        return
-    if context.user_data.get("busy"):
-        await _send(context, message.chat_id, "Поиск уже идёт. Останови кнопкой «Стоп».")
-        return
-
-    context.user_data["ask_cheap_price"] = True
-    await message.reply_text(
-        "До какой цены искать 4-символьные?\n"
-        "Цены на Fragment в TON (не в долларах).\n"
-        f"Напиши число в TON (например {CHEAP_MAX_PRICE}) или «все» — без ограничения."
-    )
-
-
-async def _cheap_four(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    max_price: float | None,
-) -> None:
-    """Показать дешёвые 4-символьные юзернеймы с Fragment.
-
-    Это не свободные имена, а лоты на продажу: бот просто собирает их
-    с Fragment и присылает список с ценами. Квота не тратится.
-    """
-    message = update.message
-    if message is None:
-        return
-    if context.user_data.get("busy"):
-        await _send(context, message.chat_id, "Поиск уже идёт. Останови кнопкой «Стоп».")
-        return
-
-    label = f"до {_fmt_price(max_price)} TON" if max_price else "без ограничения цены"
-    context.user_data["busy"] = True
-    context.user_data["stop"] = False
-    try:
-        await _send(
-            context,
-            message.chat_id,
-            f"Ищу 4-символьные на Fragment ({label})…",
-        )
-        records = await asyncio.to_thread(
-            fragment_cheap_four, max_price, CHEAP_LIMIT
-        )
-        if not records:
-            await _send(
-                context, message.chat_id, "Ничего не нашёл.", reply_markup=KEYBOARD_IDLE
-            )
-            return
-
-        lines = [f"4-символьные ({label}):"]
-        for record in records:
-            lines.append(f"• @{record.name} — {_fmt_price(record.price)} TON")
-        lines.append(f"\nВсего: {len(records)}. Ссылка: https://fragment.com")
-        await _send(
-            context, message.chat_id, "\n".join(lines), reply_markup=KEYBOARD_IDLE
-        )
-    finally:
-        context.user_data["busy"] = False
-        context.user_data["stop"] = False
 
 
 async def _search(
@@ -552,34 +481,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _search(update, context, ask_length, int(text))
         return
 
-    if context.user_data.get("ask_cheap_price"):
-        if text in ("все", "всё", "any", "0"):
-            context.user_data.pop("ask_cheap_price", None)
-            await _cheap_four(update, context, None)
-            return
-        digits = text.replace(" ", "").replace(",", "").replace(".", "")
-        if not digits.isdigit() or int(digits) <= 0:
-            await update.message.reply_text(
-                "Напиши число в TON или «все».", reply_markup=KEYBOARD
-            )
-            return
-        context.user_data.pop("ask_cheap_price", None)
-        await _cheap_four(update, context, int(digits))
-        return
-
     if text in ("5 символов", "5", "5 symbols"):
-        context.user_data.pop("ask_cheap_price", None)
         await _ask_count(update, context, 5)
     elif text in ("6 символов", "6", "6 symbols"):
-        context.user_data.pop("ask_cheap_price", None)
         await _ask_count(update, context, 6)
-    elif text in ("4 символа дешево", "4 символа", "4 cheap", "дешевые 4"):
-        context.user_data.pop("ask_length", None)
-        await _ask_cheap_price(update, context)
     else:
         await update.message.reply_text(
-            "Нажми кнопку «5 символов», «6 символов» или «4 символа дешево».",
-            reply_markup=KEYBOARD,
+            "Нажми кнопку «5 символов» или «6 символов».", reply_markup=KEYBOARD
         )
 
 
